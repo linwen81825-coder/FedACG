@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # coding: utf-8
 import copy
+import re
 import time
 
 import matplotlib.pyplot as plt
@@ -44,6 +45,25 @@ class ServerM(Server):
             param_key.startswith("fc.")
             or param_key.startswith("expert_heads.")
         )
+
+    @staticmethod
+    def _expert_index_from_state_key(param_key):
+        """
+        Map a state_dict key to its expert index:
+          - fc.*              -> Expert 0
+          - expert_heads.0.*  -> Expert 1
+          - expert_heads.1.*  -> Expert 2
+          - ...
+        Return None for Backbone/Router and other non-Expert tensors.
+        """
+        if param_key.startswith("fc."):
+            return 0
+
+        match = re.match(r"^expert_heads\.(\d+)\.", param_key)
+        if match is not None:
+            return int(match.group(1)) + 1
+
+        return None
 
     def _is_moe_fedacg(self):
         return (
@@ -94,15 +114,77 @@ class ServerM(Server):
         model.load_state_dict(sending_model_dict)
         return copy.deepcopy(model)
 
-    def aggregate(self, local_weights, local_deltas, client_ids, model_dict, current_lr):
+    def aggregate(
+        self,
+        local_weights,
+        local_deltas,
+        client_ids,
+        model_dict,
+        current_lr,
+        local_expert_activations=None,
+    ):
         C = len(client_ids)
 
-        # First perform ordinary equal-weight averaging for every model tensor.
-        # This is FedAvg for Experts. Since all selected clients are included,
-        # clients that did not activate an Expert contribute their unchanged
-        # Expert tensor (equivalently, a zero local delta).
+        # Activation-aware Expert FedAvg is used only for the MoE + FedACG
+        # configuration. The activation list is aligned with local_weights:
+        # local_expert_activations[i] contains the Expert indices actually
+        # selected at least once during selected client's local training.
+        use_activation_aware_expert_avg = (
+            self._is_moe_fedacg()
+            and local_expert_activations is not None
+        )
+
+        if use_activation_aware_expert_avg:
+            if len(local_expert_activations) != C:
+                raise ValueError(
+                    "The number of client Expert-activation records "
+                    "does not match the number of selected clients: "
+                    f"{len(local_expert_activations)} vs {C}."
+                )
+            local_expert_activations = [
+                set(active_experts)
+                for active_experts in local_expert_activations
+            ]
+
+        # Backbone and Router: ordinary original FedACG aggregation.
+        # Experts: average only clients that actually activated that Expert.
         for param_key in local_weights:
-            local_weights[param_key] = sum(local_weights[param_key]) / C
+            expert_idx = (
+                self._expert_index_from_state_key(param_key)
+                if use_activation_aware_expert_avg
+                else None
+            )
+
+            if expert_idx is None:
+                # All selected clients participate in Backbone/Router
+                # aggregation, as in the original FedACG implementation.
+                local_weights[param_key] = (
+                    sum(local_weights[param_key]) / C
+                )
+                continue
+
+            active_client_positions = [
+                client_pos
+                for client_pos, active_experts in enumerate(local_expert_activations)
+                if expert_idx in active_experts
+            ]
+
+            if active_client_positions:
+                # Equal weight for every client that actually trained this
+                # Expert. No activation-count or sample-count weighting.
+                active_weights = [
+                    local_weights[param_key][client_pos]
+                    for client_pos in active_client_positions
+                ]
+                local_weights[param_key] = (
+                    sum(active_weights) / len(active_weights)
+                )
+            else:
+                # No selected client activated this Expert in this round:
+                # keep its current global parameter unchanged.
+                # Experts are excluded from Lookahead, so model_dict holds
+                # the unmodified global Expert parameter.
+                local_weights[param_key] = model_dict[param_key]
 
         if self.args.server.momentum > 0:
 
@@ -114,9 +196,9 @@ class ServerM(Server):
                         * self.global_momentum[param_key]
                     )
 
-            # Update FedACG/FedAvgM momentum only for keys initialized by
-            # set_momentum(). For MoE + FedACG these are Backbone/Router keys.
-            # Experts are averaged above and never receive momentum.
+            # Update momentum only for keys initialized by set_momentum().
+            # For MoE + FedACG these are Backbone/Router keys only.
+            # Experts use activation-aware FedAvg and never receive momentum.
             for param_key in self.global_delta:
                 self.global_delta[param_key] = (
                     sum(local_deltas[param_key]) / C

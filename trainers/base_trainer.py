@@ -31,10 +31,8 @@ from torch.utils.data import DataLoader
 from utils import terminate_processes, initalize_random_seed, save_checkpoint
 from omegaconf import DictConfig,OmegaConf
 
-
 #from netcal.metrics import ECE
 import matplotlib.pyplot as plt
-
 
 
 @TRAINER_REGISTRY.register()
@@ -56,7 +54,7 @@ class Trainer():
         self.model = model
 
         self.checkpoint_path = Path(self.args.checkpoint_path)
-        mode = self.args.split.mode 
+        mode = self.args.split.mode
         if self.args.split.mode == 'dirichlet':
             mode += str(self.args.split.alpha)
         self.exp_path = self.checkpoint_path / self.args.dataset.name / mode / self.args.exp_name
@@ -70,19 +68,30 @@ class Trainer():
         self.lr = trainer_args.local_lr
         self.local_lr_decay = trainer_args.local_lr_decay
 
-
-        self.clients: List[Client] = [client_type(self.args, client_index=c, model=copy.deepcopy(self.model)) for c in range(self.args.trainer.num_clients)]
+        self.clients: List[Client] = [
+            client_type(self.args, client_index=c, model=copy.deepcopy(self.model))
+            for c in range(self.args.trainer.num_clients)
+        ]
         self.server = server
         if self.args.server.momentum > 0 or self.args.client.get('Dyn'):
             self.server.set_momentum(self.model)
 
         self.datasets = datasets
-        self.local_dataset_split_ids = get_dataset(self.args, self.datasets['train'], mode=self.args.split.mode)
+        self.local_dataset_split_ids = get_dataset(
+            self.args, self.datasets['train'], mode=self.args.split.mode
+        )
 
-        test_loader = DataLoader(self.datasets["test"],
-                                batch_size=args.evaler.batch_size if args.evaler.batch_size > 0 else args.batch_size,
-                                shuffle=False, num_workers=args.num_workers)
-        eval_device = self.device if not self.args.multiprocessing else torch.device(f'cuda:{self.args.main_gpu}')
+        test_loader = DataLoader(
+            self.datasets["test"],
+            batch_size=args.evaler.batch_size if args.evaler.batch_size > 0 else args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers
+        )
+        eval_device = (
+            self.device
+            if not self.args.multiprocessing
+            else torch.device(f'cuda:{self.args.main_gpu}')
+        )
         eval_params = {
             "test_loader": test_loader,
             "device": eval_device,
@@ -91,7 +100,10 @@ class Trainer():
         self.eval_params = eval_params
         self.eval_device = eval_device
         self.evaler = evaler_type(**eval_params)
-        logger.info(f"Trainer: {self.__class__}, client: {client_type}, server: {server.__class__}, evaler: {evaler_type}")
+        logger.info(
+            f"Trainer: {self.__class__}, client: {client_type}, "
+            f"server: {server.__class__}, evaler: {evaler_type}"
+        )
 
         self.start_round = 0
         if self.args.get('load_model_path'):
@@ -101,8 +113,10 @@ class Trainer():
             local_g = copy.deepcopy(self.model.state_dict())
             for key in local_g.keys():
                 local_g[key] = torch.zeros_like(local_g[key]).to('cpu')
-            self.past_local_deltas = {net_i: copy.deepcopy(local_g) for net_i in range(self.num_clients)}
-
+            self.past_local_deltas = {
+                net_i: copy.deepcopy(local_g)
+                for net_i in range(self.num_clients)
+            }
 
     def local_update(self, device, task_queue, result_queue):
         if self.args.multiprocessing:
@@ -119,7 +133,7 @@ class Trainer():
                 self.datasets['train'],
                 idxs=self.local_dataset_split_ids[task['client_idx']],
                 subset_classes=self.args.dataset.get('subset_classes'),
-                )
+            )
 
             setup_inputs = {
                 'state_dict': task['state_dict'],
@@ -133,9 +147,13 @@ class Trainer():
                 setup_inputs['past_local_deltas'] = self.past_local_deltas
                 setup_inputs['user'] = task['client_idx']
             client.setup(**setup_inputs)
-            # Local Training
-            local_model, local_loss_dict = client.local_train(global_epoch=task['global_epoch'])
-            result_queue.put((local_model, local_loss_dict))
+
+            # Local training returns the model, losses, and the set of Experts
+            # actually activated by this client's local training samples.
+            local_model, local_loss_dict, active_experts = client.local_train(
+                global_epoch=task['global_epoch']
+            )
+            result_queue.put((local_model, local_loss_dict, active_experts))
             if not self.args.multiprocessing:
                 break
 
@@ -148,13 +166,17 @@ class Trainer():
         if self.args.multiprocessing:
             ngpus_per_node = torch.cuda.device_count()
             task_queues = [mp.Queue() for _ in range(M)]
-            processes = [mp.get_context('spawn').Process(target=self.local_update, args=(
-                i % ngpus_per_node, task_queues[i], result_queue)) for i in range(M)]
+            processes = [
+                mp.get_context('spawn').Process(
+                    target=self.local_update,
+                    args=(i % ngpus_per_node, task_queues[i], result_queue)
+                )
+                for i in range(M)
+            ]
 
             # start all processes
             for p in processes:
                 p.start()
-
 
         for epoch in range(self.start_round, self.global_rounds):
 
@@ -162,26 +184,36 @@ class Trainer():
 
             global_state_dict = copy.deepcopy(self.model.state_dict())
             prev_model_weight = copy.deepcopy(self.model.state_dict())
-            
+
             # Select clients
             if self.participation_rate < 1.:
-                selected_client_ids = np.random.choice(range(self.num_clients), M, replace=False)
+                selected_client_ids = np.random.choice(
+                    range(self.num_clients), M, replace=False
+                )
             else:
                 selected_client_ids = range(len(self.clients))
-            logger.info(f"Global epoch {epoch}, Selected client : {selected_client_ids}")
+            logger.info(
+                f"Global epoch {epoch}, Selected client : {selected_client_ids}"
+            )
 
             current_lr = self.lr
 
             local_weights = defaultdict(list)
             local_loss_dicts = defaultdict(list)
             local_deltas = defaultdict(list)
-
             local_models = []
+
+            # Aligned one-to-one with the order in which local model states
+            # are appended to local_weights. Each entry is a list of Expert
+            # indices activated by that client's local training data.
+            local_expert_activations = []
 
             # FedACG lookahead momentum
             if self.args.server.get('FedACG'):
                 assert(self.args.server.momentum > 0)
-                self.model= copy.deepcopy(self.server.FedACG_lookahead(copy.deepcopy(self.model)))
+                self.model = copy.deepcopy(
+                    self.server.FedACG_lookahead(copy.deepcopy(self.model))
+                )
                 global_state_dict = copy.deepcopy(self.model.state_dict())
 
             # Client-side
@@ -200,56 +232,107 @@ class Trainer():
                     task_queue.put(task_queue_input)
                     self.local_update(self.device, task_queue, result_queue)
 
-                    local_state_dict, local_loss_dict = result_queue.get()
+                    local_state_dict, local_loss_dict, active_experts = result_queue.get()
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
                     local_models.append(local_state_dict)
+                    local_expert_activations.append(active_experts)
 
                     for param_key in local_state_dict:
                         local_weights[param_key].append(local_state_dict[param_key])
-                        local_deltas[param_key].append(local_state_dict[param_key] - global_state_dict[param_key])
-
+                        local_deltas[param_key].append(
+                            local_state_dict[param_key] - global_state_dict[param_key]
+                        )
 
             if self.args.multiprocessing:
                 for _ in range(len(selected_client_ids)):
-                    # Retrieve results from the queue
+                    # Retrieve results from the queue.
                     result = result_queue.get()
-                    local_state_dict, local_loss_dict = result
+                    local_state_dict, local_loss_dict, active_experts = result
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
                     local_models.append(local_state_dict)
+                    local_expert_activations.append(active_experts)
 
-                    # If you want to save gpu memory, make sure that weights are not allocated to GPU
                     for param_key in local_state_dict:
                         local_weights[param_key].append(local_state_dict[param_key])
-                        local_deltas[param_key].append(local_state_dict[param_key] - global_state_dict[param_key])
+                        local_deltas[param_key].append(
+                            local_state_dict[param_key] - global_state_dict[param_key]
+                        )
 
-            logger.info(f"Global epoch {epoch}, Train End. Total Time: {time.time() - start:.2f}s")
+            logger.info(
+                f"Global epoch {epoch}, Train End. "
+                f"Total Time: {time.time() - start:.2f}s"
+            )
 
+            # Log how many selected clients actually trained each Expert.
+            if self.args.model.get('moe', False):
+                num_experts = int(self.args.model.get('num_experts', 0))
+                active_client_counts = [
+                    sum(
+                        expert_idx in active_experts
+                        for active_experts in local_expert_activations
+                    )
+                    for expert_idx in range(num_experts)
+                ]
+                logger.info(
+                    f"Global epoch {epoch}, Active clients per expert: "
+                    f"{active_client_counts}"
+                )
 
             # Server-side
-            updated_global_state_dict = self.server.aggregate(local_weights, local_deltas,
-                                                              selected_client_ids, copy.deepcopy(global_state_dict), current_lr)
+            if (
+                self.args.server.get('FedACG')
+                and self.args.model.get('moe', False)
+            ):
+                updated_global_state_dict = self.server.aggregate(
+                    local_weights,
+                    local_deltas,
+                    selected_client_ids,
+                    copy.deepcopy(global_state_dict),
+                    current_lr,
+                    local_expert_activations=local_expert_activations,
+                )
+            else:
+                updated_global_state_dict = self.server.aggregate(
+                    local_weights,
+                    local_deltas,
+                    selected_client_ids,
+                    copy.deepcopy(global_state_dict),
+                    current_lr,
+                )
+
             self.model.load_state_dict(updated_global_state_dict)
 
-            local_datasets = [DatasetSplit(self.datasets['train'], idxs=self.local_dataset_split_ids[client_id]) for client_id in selected_client_ids]
+            local_datasets = [
+                DatasetSplit(
+                    self.datasets['train'],
+                    idxs=self.local_dataset_split_ids[client_id]
+                )
+                for client_id in selected_client_ids
+            ]
 
             # Logging
-            wandb_dict = {loss_key: np.mean(local_loss_dicts[loss_key]) for loss_key in local_loss_dicts}
+            wandb_dict = {
+                loss_key: np.mean(local_loss_dicts[loss_key])
+                for loss_key in local_loss_dicts
+            }
             wandb_dict['lr'] = self.lr
-            
+
             model_device = next(self.model.parameters()).device
             if self.args.eval.freq > 0 and epoch % self.args.eval.freq == 0:
                 self.evaluate(epoch=epoch, local_datasets=local_datasets)
 
-            if (self.args.save_freq > 0 and (epoch + 1) % self.args.save_freq == 0) or (epoch + 1 == self.args.trainer.global_rounds):
+            if (
+                self.args.save_freq > 0
+                and (epoch + 1) % self.args.save_freq == 0
+            ) or (epoch + 1 == self.args.trainer.global_rounds):
                 self.save_model(epoch=epoch)
 
             self.wandb_log(wandb_dict, step=epoch)
             gc.collect()
-
 
         if self.args.multiprocessing:
             # Terminate Processes
@@ -258,12 +341,13 @@ class Trainer():
         return
 
     def lr_update(self, epoch: int) -> None:
-        self.lr = self.args.trainer.local_lr * (self.local_lr_decay) ** (epoch)
+        self.lr = self.args.trainer.local_lr * (
+            self.local_lr_decay
+        ) ** (epoch)
         return
-    
 
     def save_model(self, epoch: int = -1, suffix: str = '') -> None:
-        
+
         model_path = self.exp_path / self.args.output_model_path
         if not model_path.parent.exists():
             model_path.parent.mkdir(parents=True, exist_ok=True)
@@ -273,48 +357,61 @@ class Trainer():
 
         if suffix:
             model_path = Path(f"{model_path}.{suffix}")
-        
-        save_checkpoint(self.model, model_path, epoch, save_torch=True, use_breakpoint=False)      
-        print(f'Saved model at {model_path}')  
+
+        save_checkpoint(
+            self.model,
+            model_path,
+            epoch,
+            save_torch=True,
+            use_breakpoint=False
+        )
+        print(f'Saved model at {model_path}')
         return
-    
 
     def load_model(self) -> None:
         if self.args.get('load_model_path'):
             saved_dict = torch.load(self.args.load_model_path)
-            self.model.load_state_dict(saved_dict['model_state_dict'], strict=False)
-            self.start_round = saved_dict["epoch"]+1
-            logger.warning(f'Load model from {self.args.load_model_path}, epoch {saved_dict["epoch"]}')
-            
+            self.model.load_state_dict(
+                saved_dict['model_state_dict'],
+                strict=False
+            )
+            self.start_round = saved_dict["epoch"] + 1
+            logger.warning(
+                f'Load model from {self.args.load_model_path}, '
+                f'epoch {saved_dict["epoch"]}'
+            )
         return
-
 
     def wandb_log(self, log: Dict, step: int = None):
         if self.args.wandb:
             wandb.log(log, step=step)
 
-    def validate(self, epoch: int, ) -> Dict:
+    def validate(self, epoch: int) -> Dict:
         return
 
-    def evaluate(self, epoch: int, local_datasets: List[torch.utils.data.Dataset] = None) -> Dict:
+    def evaluate(
+        self,
+        epoch: int,
+        local_datasets: List[torch.utils.data.Dataset] = None
+    ) -> Dict:
 
-        results = self.evaler.eval(model=copy.deepcopy(self.model), epoch=epoch)
+        results = self.evaler.eval(
+            model=copy.deepcopy(self.model),
+            epoch=epoch
+        )
         acc = results["acc"]
 
         wandb_dict = {
             f"acc/{self.args.dataset.name}": acc,
-            }
+        }
 
-        logger.warning(f'[Epoch {epoch}] Test Accuracy: {acc:.2f}%')
+        logger.warning(
+            f'[Epoch {epoch}] Test Accuracy: {acc:.2f}%'
+        )
 
         plt.close()
-        
+
         self.wandb_log(wandb_dict, step=epoch)
         return {
             "acc": acc
         }
-    
-
-
-
-    

@@ -108,7 +108,7 @@ class Client():
                 sorted_class_dict[key] = local_dataset.class_dict[key]
             self.label_distrib = torch.zeros(len(local_dataset.dataset.classes), device=self.device)
             for key in sorted_class_dict:
-                self.label_distrib[int(key)] = sorted_class_dict[key]
+                self.label_distrib[int(key)] = local_dataset.class_dict[key]
 
         # For FedDyn
         if self.args.client.get('Dyn'):
@@ -158,6 +158,10 @@ class Client():
 
     def local_train(self, global_epoch, **kwargs):
         self.global_epoch = global_epoch
+
+        # Track Experts actually selected by at least one local training sample
+        # during this client's complete local-training phase.
+        self.active_experts = set()
 
         self.model.to(self.device)
         self.global_model.to(self.device)
@@ -222,12 +226,30 @@ class Client():
 
         gc.collect()
 
-        return self.model.state_dict(), loss_dict
+        return (
+            self.model.state_dict(),
+            loss_dict,
+            sorted(self.active_experts),
+        )
 
     def _algorithm(self, images, labels) -> Dict:
         losses = defaultdict(float)
 
         results = self.model(images)
+
+        # Record actual sparse Top-k routing decisions for this local batch.
+        # The set is accumulated across all batches and local epochs.
+        if "expert_indices" in results:
+            active_in_batch = (
+                results["expert_indices"]
+                .detach()
+                .reshape(-1)
+                .unique()
+                .cpu()
+                .tolist()
+            )
+            self.active_experts.update(int(idx) for idx in active_in_batch)
+
         cls_loss = self.criterion(results["logit"], labels)
         losses["cls"] = cls_loss
 
@@ -236,7 +258,7 @@ class Client():
             losses["moe_aux"] = results["aux_loss"]
 
         # Original FedACG proximal regularization is retained for
-        # Backbone + Router only. Expert parameters use plain FedAvg:
+        # Backbone + Router only. Experts use activation-aware FedAvg:
         # no FedACG lookahead, no FedACG momentum, and no FedACG proximal term.
         if self.args.client.get('prox_loss'):
             prox_loss = 0
