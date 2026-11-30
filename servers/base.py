@@ -40,7 +40,7 @@ class ServerM(Server):
     def _expert_index_from_state_key(param_key):
         if param_key.startswith("fc."):
             return 0
-        match = re.match(r"^expert_heads\\.(\\d+)\\.", param_key)
+        match = re.match(r"^expert_heads\.(\d+)\.", param_key)
         if match is not None:
             return int(match.group(1)) + 1
         return None
