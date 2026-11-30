@@ -1,21 +1,15 @@
 #!/usr/bin/env python
 # coding: utf-8
 import copy
-import re
-import time
+import logging
 import math
+import re
 
-import matplotlib.pyplot as plt
 import torch
-import torch.multiprocessing as mp
-from sklearn.manifold import TSNE
-
-from utils import *
-from utils.metrics import evaluate
-from models import build_encoder
-from typing import Callable, Dict, Tuple, Union, List
 
 from servers.build import SERVER_REGISTRY
+
+logger = logging.getLogger(__name__)
 
 
 @SERVER_REGISTRY.register()
@@ -23,12 +17,11 @@ class Server():
 
     def __init__(self, args):
         self.args = args
-        return
 
     def aggregate(self, local_weights, local_deltas, client_ids, model_dict, current_lr):
-        C = len(client_ids)
+        client_count = len(client_ids)
         for param_key in local_weights:
-            local_weights[param_key] = sum(local_weights[param_key]) / C
+            local_weights[param_key] = sum(local_weights[param_key]) / client_count
         return local_weights
 
 
@@ -37,11 +30,7 @@ class ServerM(Server):
 
     @staticmethod
     def _is_expert_state_key(param_key):
-        """
-        ResNet18_MoE parameter naming:
-          - fc.*: Expert 0
-          - expert_heads.*: remaining Experts
-        """
+        # ResNet18_MoE: fc.* is Expert 0; expert_heads.* are Experts 1..N-1.
         return (
             param_key.startswith("fc.")
             or param_key.startswith("expert_heads.")
@@ -49,20 +38,11 @@ class ServerM(Server):
 
     @staticmethod
     def _expert_index_from_state_key(param_key):
-        """
-        Map a state_dict key to its Expert index:
-          - fc.*              -> Expert 0
-          - expert_heads.0.*  -> Expert 1
-          - expert_heads.1.*  -> Expert 2
-          - ...
-        """
         if param_key.startswith("fc."):
             return 0
-
-        match = re.match(r"^expert_heads\.(\d+)\.", param_key)
+        match = re.match(r"^expert_heads\\.(\\d+)\\.", param_key)
         if match is not None:
             return int(match.group(1)) + 1
-
         return None
 
     def _is_moe_fedacg(self):
@@ -77,38 +57,71 @@ class ServerM(Server):
         self.expert_global_delta = {}
         self.expert_global_momentum = {}
         self.expert_state_keys = {}
+        self.expert_momentum_beta = {}
+        self.expert_round = 0
+        self.last_expert_stats = {}
 
         if self._is_moe_fedacg():
-            # Shared Backbone + Router retain the original FedACG momentum.
-            shared_momentum_keys = [
+            # Expert-specific adaptive coefficients are independent from
+            # server.momentum, which remains unchanged for Backbone + Router.
+            self.expert_momentum_high = float(
+                self.args.server.get(
+                    "expert_momentum_high", self.args.server.momentum
+                )
+            )
+            self.expert_momentum_low = float(
+                self.args.server.get("expert_momentum_low", 0.3)
+            )
+            self.expert_momentum_threshold = float(
+                self.args.server.get("expert_momentum_threshold", 0.2)
+            )
+            self.expert_momentum_eps = float(
+                self.args.server.get("expert_momentum_eps", 1e-12)
+            )
+
+            if not (
+                0.0 <= self.expert_momentum_low
+                <= self.expert_momentum_high < 1.0
+            ):
+                raise ValueError(
+                    "Expert momentum must satisfy "
+                    "0 <= expert_momentum_low <= expert_momentum_high < 1."
+                )
+            if not 0.0 <= self.expert_momentum_threshold <= 1.0:
+                raise ValueError(
+                    "expert_momentum_threshold must be in [0, 1]."
+                )
+            if self.expert_momentum_eps <= 0.0:
+                raise ValueError("expert_momentum_eps must be positive.")
+
+            # Backbone + Router retain the original FedACG momentum state.
+            shared_keys = [
                 key for key in state_dict
                 if not self._is_expert_state_key(key)
             ]
 
-            # Each Expert gets its own independent FedACG state.
+            # Each Expert maintains independent delta and momentum tensors.
             for key in state_dict:
                 expert_idx = self._expert_index_from_state_key(key)
                 if expert_idx is not None:
                     self.expert_state_keys.setdefault(expert_idx, []).append(key)
 
-            if not shared_momentum_keys:
+            if not shared_keys:
                 raise RuntimeError(
-                    "MoE + FedACG was enabled, but no Backbone/Router "
-                    "state-dict keys were found."
+                    "MoE + FedACG enabled, but no Backbone/Router keys were found."
                 )
             if not self.expert_state_keys:
                 raise RuntimeError(
-                    "MoE + FedACG was enabled, but no Expert state-dict "
-                    "keys (fc.* or expert_heads.*) were found."
+                    "MoE + FedACG enabled, but no Expert keys were found."
                 )
 
             self.global_delta = {
                 key: torch.zeros_like(state_dict[key])
-                for key in shared_momentum_keys
+                for key in shared_keys
             }
             self.global_momentum = {
                 key: torch.zeros_like(state_dict[key])
-                for key in shared_momentum_keys
+                for key in shared_keys
             }
 
             for expert_idx, keys in self.expert_state_keys.items():
@@ -120,9 +133,13 @@ class ServerM(Server):
                     key: torch.zeros_like(state_dict[key])
                     for key in keys
                 }
+                # Start each Expert at beta_high. Round 1 has no reliable
+                # previous direction observation to justify lowering beta.
+                self.expert_momentum_beta[expert_idx] = (
+                    self.expert_momentum_high
+                )
         else:
-            # Preserve original full-model behavior for non-MoE FedACG,
-            # FedAvgM, and other existing configurations.
+            # Preserve original full-model behavior for non-MoE FedACG / FedAvgM.
             all_keys = list(state_dict.keys())
             self.global_delta = {
                 key: torch.zeros_like(state_dict[key])
@@ -133,38 +150,97 @@ class ServerM(Server):
                 for key in all_keys
             }
 
-        self.last_expert_stats = {}
-
     @torch.no_grad()
     def FedACG_lookahead(self, model):
         sending_model_dict = copy.deepcopy(model.state_dict())
-        momentum_factor = self.args.server.momentum
 
-        # Original FedACG Lookahead for shared Backbone + Router.
+        # Original FedACG Lookahead for Backbone + Router: unchanged.
+        backbone_router_beta = float(self.args.server.momentum)
         for key in self.global_momentum:
             sending_model_dict[key] += (
-                momentum_factor * self.global_momentum[key]
+                backbone_router_beta * self.global_momentum[key]
             )
 
-        # Independent FedACG Lookahead for each Expert.
-        # The Expert momentum is not mixed with Backbone/Router momentum.
+        # Each Expert uses its coefficient for THIS round's Lookahead.
+        # The exact same coefficient is used in the momentum update below.
         if self._is_moe_fedacg():
             for expert_idx, expert_momentum in self.expert_global_momentum.items():
+                beta_used = self.expert_momentum_beta[expert_idx]
                 for key, momentum in expert_momentum.items():
-                    sending_model_dict[key] += momentum_factor * momentum
+                    sending_model_dict[key] += beta_used * momentum
 
         model.load_state_dict(sending_model_dict)
         return copy.deepcopy(model)
 
     @staticmethod
     def _tensor_group_norm(tensors):
-        """L2 norm over a group of state-dict tensors."""
         squared_norm = 0.0
         for tensor in tensors:
             squared_norm += float(
                 torch.sum(tensor.detach().float() ** 2).item()
             )
         return math.sqrt(squared_norm)
+
+    @staticmethod
+    def _group_cosine(left_tensors, right_tensors, left_norm, right_norm):
+        if left_norm <= 0.0 or right_norm <= 0.0:
+            return None
+
+        dot_product = 0.0
+        for left, right in zip(left_tensors, right_tensors):
+            dot_product += float(
+                torch.sum(
+                    left.detach().float() * right.detach().float()
+                ).item()
+            )
+        cosine = dot_product / (left_norm * right_norm)
+        return max(-1.0, min(1.0, cosine))
+
+    def _next_expert_beta(self, beta_used, cosine):
+        """
+        One-round-lagged adaptive rule:
+          cosine < -threshold: use beta_low next round;
+          cosine > +threshold: use beta_high next round;
+          otherwise: retain beta_used (dead zone).
+        """
+        if cosine is None:
+            return beta_used
+        if cosine < -self.expert_momentum_threshold:
+            return self.expert_momentum_low
+        if cosine > self.expert_momentum_threshold:
+            return self.expert_momentum_high
+        return beta_used
+
+    def _log_expert_adaptation(self):
+        # Detailed per-Expert diagnostics every 10 MoE communication rounds.
+        if self.expert_round % 10 != 0:
+            return
+
+        entries = []
+        for expert_idx in sorted(self.last_expert_stats):
+            stats = self.last_expert_stats[expert_idx]
+
+            def fmt(value):
+                return "NA" if value is None else f"{value:.3e}"
+
+            cosine = stats["cosine"]
+            cosine_text = "NA" if cosine is None else f"{cosine:.3f}"
+            entries.append(
+                f"E{expert_idx}"
+                f"(active={stats['active_clients']},"
+                f"beta={stats['beta_used']:.2f}->{stats['beta_next']:.2f},"
+                f"cos={cosine_text},"
+                f"delta={fmt(stats['delta_norm'])},"
+                f"old_m={fmt(stats['old_momentum_norm'])},"
+                f"new_m={fmt(stats['momentum_norm'])},"
+                f"upd/m={fmt(stats['update_momentum_ratio'])})"
+            )
+
+        logger.info(
+            "[ExpertAdaptiveMomentum] Round %d: %s",
+            self.expert_round,
+            " | ".join(entries),
+        )
 
     def aggregate(
         self,
@@ -175,7 +251,9 @@ class ServerM(Server):
         current_lr,
         local_expert_activations=None,
     ):
-        C = len(client_ids)
+        client_count = len(client_ids)
+        if client_count == 0:
+            return local_weights
 
         use_activation_aware_expert_fedacg = (
             self._is_moe_fedacg()
@@ -183,20 +261,19 @@ class ServerM(Server):
         )
 
         if use_activation_aware_expert_fedacg:
-            if len(local_expert_activations) != C:
+            if len(local_expert_activations) != client_count:
                 raise ValueError(
-                    "The number of client Expert-activation records "
-                    "does not match the number of selected clients: "
-                    f"{len(local_expert_activations)} vs {C}."
+                    "The number of Expert-activation records does not match "
+                    f"selected clients: {len(local_expert_activations)} vs {client_count}."
                 )
             local_expert_activations = [
                 set(active_experts)
                 for active_experts in local_expert_activations
             ]
+            self.expert_round += 1
 
-        # First aggregate model weights:
-        #   Backbone + Router: all selected clients, as original FedACG.
-        #   Expert e: only clients that actually activated Expert e.
+        # Backbone + Router: all selected clients have equal weight.
+        # Expert e: only clients that actually activated e have equal weight.
         for param_key in local_weights:
             expert_idx = (
                 self._expert_index_from_state_key(param_key)
@@ -206,7 +283,7 @@ class ServerM(Server):
 
             if expert_idx is None:
                 local_weights[param_key] = (
-                    sum(local_weights[param_key]) / C
+                    sum(local_weights[param_key]) / client_count
                 )
                 continue
 
@@ -225,24 +302,24 @@ class ServerM(Server):
                     sum(active_weights) / len(active_weights)
                 )
             else:
-                # model_dict is the pre-Lookahead global state supplied by
-                # Trainer. An inactive Expert must not move with Lookahead.
+                # model_dict is the pre-Lookahead global state. An inactive
+                # Expert must not retain a temporary Lookahead displacement.
                 local_weights[param_key] = model_dict[param_key]
 
         if self.args.server.momentum > 0:
 
-            if not self.args.server.get('FedACG'):
-                # Preserve the original FedAvgM behavior.
+            if not self.args.server.get("FedACG"):
+                # Original FedAvgM behavior (unchanged).
                 for param_key in local_weights:
                     local_weights[param_key] += (
                         self.args.server.momentum
                         * self.global_momentum[param_key]
                     )
 
-            # Original FedACG momentum for shared Backbone + Router.
+            # Original FedACG momentum for Backbone + Router (unchanged).
             for param_key in self.global_delta:
                 self.global_delta[param_key] = (
-                    sum(local_deltas[param_key]) / C
+                    sum(local_deltas[param_key]) / client_count
                 )
                 self.global_momentum[param_key] = (
                     self.args.server.momentum
@@ -250,11 +327,8 @@ class ServerM(Server):
                     + self.global_delta[param_key]
                 )
 
-            # Independent Expert FedACG momentum.
             self.last_expert_stats = {}
             if use_activation_aware_expert_fedacg:
-                momentum_factor = self.args.server.momentum
-
                 for expert_idx, expert_keys in self.expert_state_keys.items():
                     active_positions = [
                         client_pos
@@ -262,18 +336,19 @@ class ServerM(Server):
                         if expert_idx in active_experts
                     ]
 
+                    beta_used = self.expert_momentum_beta[expert_idx]
                     old_momentum_tensors = [
                         self.expert_global_momentum[expert_idx][key]
                         for key in expert_keys
                     ]
+                    old_momentum_norm = self._tensor_group_norm(
+                        old_momentum_tensors
+                    )
 
                     if active_positions:
                         delta_tensors = []
-                        old_momentum_tensors_for_cosine = []
-
                         for key in expert_keys:
-                            # Average only the clients that actually trained
-                            # this Expert. Every active client has equal weight.
+                            # Equal average over clients that activated this Expert.
                             expert_delta = (
                                 sum(
                                     local_deltas[key][client_pos]
@@ -281,62 +356,78 @@ class ServerM(Server):
                                 )
                                 / len(active_positions)
                             )
-
-                            old_momentum = self.expert_global_momentum[expert_idx][key]
                             delta_tensors.append(expert_delta)
-                            old_momentum_tensors_for_cosine.append(old_momentum)
-
                             self.expert_global_delta[expert_idx][key] = (
                                 expert_delta.detach().clone()
                             )
-                            self.expert_global_momentum[expert_idx][key] = (
-                                momentum_factor * old_momentum
-                                + expert_delta
-                            )
 
                         delta_norm = self._tensor_group_norm(delta_tensors)
-                        old_momentum_norm = self._tensor_group_norm(
-                            old_momentum_tensors_for_cosine
+                        cosine = self._group_cosine(
+                            delta_tensors,
+                            old_momentum_tensors,
+                            delta_norm,
+                            old_momentum_norm,
                         )
+
+                        # Update with beta_used, the SAME coefficient used by
+                        # this round's Expert Lookahead.
+                        for key, expert_delta in zip(expert_keys, delta_tensors):
+                            old_momentum = self.expert_global_momentum[expert_idx][key]
+                            self.expert_global_momentum[expert_idx][key] = (
+                                beta_used * old_momentum + expert_delta
+                            )
+
                         new_momentum_norm = self._tensor_group_norm([
                             self.expert_global_momentum[expert_idx][key]
                             for key in expert_keys
                         ])
 
-                        dot_product = 0.0
-                        for delta_tensor, old_momentum in zip(
-                            delta_tensors, old_momentum_tensors_for_cosine
-                        ):
-                            dot_product += float(
-                                torch.sum(
-                                    delta_tensor.detach().float()
-                                    * old_momentum.detach().float()
-                                ).item()
-                            )
-
-                        if delta_norm > 0.0 and old_momentum_norm > 0.0:
-                            cosine = dot_product / (
-                                delta_norm * old_momentum_norm
+                        effective_history_norm = beta_used * old_momentum_norm
+                        if effective_history_norm > self.expert_momentum_eps:
+                            update_momentum_ratio = (
+                                delta_norm / effective_history_norm
                             )
                         else:
-                            cosine = None
+                            update_momentum_ratio = None
 
+                        # Current delta is only available AFTER local training.
+                        # Therefore this decision changes beta for NEXT round.
+                        beta_next = self._next_expert_beta(beta_used, cosine)
+                        self.expert_momentum_beta[expert_idx] = beta_next
+
+                        adapted = abs(beta_next - beta_used) > 1e-12
                         self.last_expert_stats[expert_idx] = {
                             "active_clients": len(active_positions),
+                            "beta_used": beta_used,
+                            "beta_next": beta_next,
+                            "adapted": adapted,
                             "delta_norm": delta_norm,
+                            "old_momentum_norm": old_momentum_norm,
                             "momentum_norm": new_momentum_norm,
                             "cosine": cosine,
+                            "update_momentum_ratio": update_momentum_ratio,
                         }
+
+                        if adapted:
+                            logger.info(
+                                "[ExpertMomentumAdapt] Round %d Expert %d: "
+                                "cosine=%.4f, beta %.2f -> %.2f",
+                                self.expert_round,
+                                expert_idx,
+                                cosine,
+                                beta_used,
+                                beta_next,
+                            )
                     else:
-                        # No client activated this Expert:
-                        #   1. no parameter update (already restored above);
-                        #   2. clear current-round delta;
-                        #   3. decay its historical momentum.
+                        # Inactive Expert:
+                        # - freeze its parameter at the pre-Lookahead value;
+                        # - decay momentum with this round's beta;
+                        # - keep beta because no direction observation exists.
                         for key in expert_keys:
                             self.expert_global_delta[expert_idx][key].zero_()
+                            old_momentum = self.expert_global_momentum[expert_idx][key]
                             self.expert_global_momentum[expert_idx][key] = (
-                                momentum_factor
-                                * self.expert_global_momentum[expert_idx][key]
+                                beta_used * old_momentum
                             )
 
                         decayed_momentum_norm = self._tensor_group_norm([
@@ -345,10 +436,17 @@ class ServerM(Server):
                         ])
                         self.last_expert_stats[expert_idx] = {
                             "active_clients": 0,
+                            "beta_used": beta_used,
+                            "beta_next": beta_used,
+                            "adapted": False,
                             "delta_norm": None,
+                            "old_momentum_norm": old_momentum_norm,
                             "momentum_norm": decayed_momentum_norm,
                             "cosine": None,
+                            "update_momentum_ratio": None,
                         }
+
+                self._log_expert_adaptation()
 
         return local_weights
 
@@ -357,17 +455,16 @@ class ServerM(Server):
 class ServerAdam(Server):
 
     def set_momentum(self, model):
-
         global_delta = copy.deepcopy(model.state_dict())
-        for key in global_delta.keys():
+        for key in global_delta:
             global_delta[key] = torch.zeros_like(global_delta[key])
 
         global_momentum = copy.deepcopy(model.state_dict())
-        for key in global_momentum.keys():
+        for key in global_momentum:
             global_momentum[key] = torch.zeros_like(global_momentum[key])
 
         global_v = copy.deepcopy(model.state_dict())
-        for key in global_v.keys():
+        for key in global_v:
             global_v[key] = torch.zeros_like(global_v[key]) + (
                 self.args.server.tau * self.args.server.tau
             )
@@ -377,11 +474,11 @@ class ServerAdam(Server):
         self.global_v = global_v
 
     def aggregate(self, local_weights, local_deltas, client_ids, model_dict, current_lr):
-        C = len(client_ids)
+        client_count = len(client_ids)
         server_lr = self.args.trainer.global_lr
 
         for param_key in local_deltas:
-            self.global_delta[param_key] = sum(local_deltas[param_key]) / C
+            self.global_delta[param_key] = sum(local_deltas[param_key]) / client_count
             self.global_momentum[param_key] = (
                 self.args.server.momentum * self.global_momentum[param_key]
                 + (1 - self.args.server.momentum) * self.global_delta[param_key]
@@ -392,7 +489,7 @@ class ServerAdam(Server):
                 * (self.global_delta[param_key] * self.global_delta[param_key])
             )
 
-        for param_key in model_dict.keys():
+        for param_key in model_dict:
             model_dict[param_key] += (
                 server_lr * self.global_momentum[param_key]
                 / ((self.global_v[param_key] ** 0.5) + self.args.server.tau)
@@ -405,20 +502,19 @@ class ServerAdam(Server):
 class ServerDyn(Server):
 
     def set_momentum(self, model):
-        # global_momentum is h^t in FedDyn paper
+        # global_momentum is h^t in the FedDyn paper.
         global_delta = copy.deepcopy(model.state_dict())
-        for key in global_delta.keys():
+        for key in global_delta:
             global_delta[key] = torch.zeros_like(global_delta[key])
 
         global_momentum = copy.deepcopy(model.state_dict())
-        for key in global_momentum.keys():
+        for key in global_momentum:
             global_momentum[key] = torch.zeros_like(global_momentum[key])
 
         self.global_delta = global_delta
         self.global_momentum = global_momentum
 
     def aggregate(self, local_weights, local_deltas, client_ids, model_dict, current_lr):
-        C = len(client_ids)
         for param_key in self.global_momentum:
             self.global_momentum[param_key] -= (
                 self.args.client.Dyn.alpha
@@ -426,7 +522,7 @@ class ServerDyn(Server):
                 * sum(local_deltas[param_key])
             )
             local_weights[param_key] = (
-                sum(local_weights[param_key]) / C
+                sum(local_weights[param_key]) / len(client_ids)
                 - 1 / self.args.client.Dyn.alpha * self.global_momentum[param_key]
             )
         return local_weights
