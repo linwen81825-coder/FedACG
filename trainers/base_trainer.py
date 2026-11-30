@@ -148,12 +148,21 @@ class Trainer():
                 setup_inputs['user'] = task['client_idx']
             client.setup(**setup_inputs)
 
-            # Local training returns the model, losses, and the set of Experts
-            # actually activated by this client's local training samples.
-            local_model, local_loss_dict, active_experts = client.local_train(
-                global_epoch=task['global_epoch']
-            )
-            result_queue.put((local_model, local_loss_dict, active_experts))
+            # Local training returns local weights, losses, active Experts,
+            # and Top-k routing-assignment counts for each Expert.
+            (
+                local_model,
+                local_loss_dict,
+                active_experts,
+                expert_token_counts,
+            ) = client.local_train(global_epoch=task['global_epoch'])
+
+            result_queue.put((
+                local_model,
+                local_loss_dict,
+                active_experts,
+                expert_token_counts,
+            ))
             if not self.args.multiprocessing:
                 break
 
@@ -183,6 +192,8 @@ class Trainer():
             self.lr_update(epoch=epoch)
 
             global_state_dict = copy.deepcopy(self.model.state_dict())
+            # Keep the pre-Lookahead global parameters separately. This is
+            # required to freeze an Expert when no client activates it.
             prev_model_weight = copy.deepcopy(self.model.state_dict())
 
             # Select clients
@@ -203,17 +214,18 @@ class Trainer():
             local_deltas = defaultdict(list)
             local_models = []
 
-            # Aligned one-to-one with the order in which local model states
-            # are appended to local_weights. Each entry is a list of Expert
-            # indices activated by that client's local training data.
+            # Aligned with local_weights/local_deltas in result arrival order.
             local_expert_activations = []
+            local_expert_token_counts = []
 
-            # FedACG lookahead momentum
+            # Shared Backbone/Router and each Expert receive their own
+            # FedACG Lookahead through ServerM.FedACG_lookahead().
             if self.args.server.get('FedACG'):
                 assert(self.args.server.momentum > 0)
                 self.model = copy.deepcopy(
                     self.server.FedACG_lookahead(copy.deepcopy(self.model))
                 )
+                # Local deltas must be measured from the Lookahead parameters.
                 global_state_dict = copy.deepcopy(self.model.state_dict())
 
             # Client-side
@@ -232,12 +244,19 @@ class Trainer():
                     task_queue.put(task_queue_input)
                     self.local_update(self.device, task_queue, result_queue)
 
-                    local_state_dict, local_loss_dict, active_experts = result_queue.get()
+                    (
+                        local_state_dict,
+                        local_loss_dict,
+                        active_experts,
+                        expert_token_counts,
+                    ) = result_queue.get()
+
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
                     local_models.append(local_state_dict)
                     local_expert_activations.append(active_experts)
+                    local_expert_token_counts.append(expert_token_counts)
 
                     for param_key in local_state_dict:
                         local_weights[param_key].append(local_state_dict[param_key])
@@ -247,14 +266,22 @@ class Trainer():
 
             if self.args.multiprocessing:
                 for _ in range(len(selected_client_ids)):
-                    # Retrieve results from the queue.
+                    # Queue arrival order is arbitrary, but activation/count
+                    # metadata and model tensors are appended together.
                     result = result_queue.get()
-                    local_state_dict, local_loss_dict, active_experts = result
+                    (
+                        local_state_dict,
+                        local_loss_dict,
+                        active_experts,
+                        expert_token_counts,
+                    ) = result
+
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
                     local_models.append(local_state_dict)
                     local_expert_activations.append(active_experts)
+                    local_expert_token_counts.append(expert_token_counts)
 
                     for param_key in local_state_dict:
                         local_weights[param_key].append(local_state_dict[param_key])
@@ -267,9 +294,12 @@ class Trainer():
                 f"Total Time: {time.time() - start:.2f}s"
             )
 
-            # Log how many selected clients actually trained each Expert.
+            # Compact per-round Expert statistics:
+            #   - number of selected clients that activated each Expert;
+            #   - share of all Top-k sample-to-Expert assignments.
             if self.args.model.get('moe', False):
                 num_experts = int(self.args.model.get('num_experts', 0))
+
                 active_client_counts = [
                     sum(
                         expert_idx in active_experts
@@ -277,12 +307,33 @@ class Trainer():
                     )
                     for expert_idx in range(num_experts)
                 ]
+
+                total_token_counts = [
+                    sum(
+                        client_counts[expert_idx]
+                        for client_counts in local_expert_token_counts
+                    )
+                    for expert_idx in range(num_experts)
+                ]
+                total_assignments = sum(total_token_counts)
+
+                if total_assignments > 0:
+                    token_share = [
+                        100.0 * count / total_assignments
+                        for count in total_token_counts
+                    ]
+                else:
+                    token_share = [0.0 for _ in range(num_experts)]
+
                 logger.info(
-                    f"Global epoch {epoch}, Active clients per expert: "
-                    f"{active_client_counts}"
+                    f"[ExpertStats] Round {epoch + 1}: "
+                    f"active_clients={active_client_counts}, "
+                    f"token_share={[round(value, 1) for value in token_share]}"
                 )
 
-            # Server-side
+            # Server-side. Pass the pre-Lookahead global state as model_dict
+            # so an Expert with no active client is frozen at its true global
+            # parameter, not at the temporary Lookahead parameter.
             if (
                 self.args.server.get('FedACG')
                 and self.args.model.get('moe', False)
@@ -291,7 +342,7 @@ class Trainer():
                     local_weights,
                     local_deltas,
                     selected_client_ids,
-                    copy.deepcopy(global_state_dict),
+                    copy.deepcopy(prev_model_weight),
                     current_lr,
                     local_expert_activations=local_expert_activations,
                 )
@@ -303,6 +354,42 @@ class Trainer():
                     copy.deepcopy(global_state_dict),
                     current_lr,
                 )
+
+            # Expert optimization diagnostics are intentionally sparse:
+            # emit one line every 10 communication rounds.
+            if (
+                self.args.server.get('FedACG')
+                and self.args.model.get('moe', False)
+                and (epoch + 1) % 10 == 0
+            ):
+                expert_stats = getattr(self.server, "last_expert_stats", {})
+                if expert_stats:
+                    delta_norms = []
+                    momentum_norms = []
+                    cosines = []
+
+                    for expert_idx in range(int(self.args.model.get('num_experts', 0))):
+                        stats = expert_stats.get(expert_idx, {})
+                        delta_norm = stats.get("delta_norm")
+                        momentum_norm = stats.get("momentum_norm")
+                        cosine = stats.get("cosine")
+
+                        delta_norms.append(
+                            "NA" if delta_norm is None else f"{delta_norm:.3e}"
+                        )
+                        momentum_norms.append(
+                            "NA" if momentum_norm is None else f"{momentum_norm:.3e}"
+                        )
+                        cosines.append(
+                            "NA" if cosine is None else f"{cosine:.3f}"
+                        )
+
+                    logger.info(
+                        f"[ExpertOptimization] Round {epoch + 1}: "
+                        f"delta_norm={delta_norms}, "
+                        f"momentum_norm={momentum_norms}, "
+                        f"cosine={cosines}"
+                    )
 
             self.model.load_state_dict(updated_global_state_dict)
 

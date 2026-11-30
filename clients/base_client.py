@@ -4,6 +4,7 @@ import copy
 import time
 
 import matplotlib.pyplot as plt
+import torch
 import torch.multiprocessing as mp
 import gc
 
@@ -159,9 +160,11 @@ class Client():
     def local_train(self, global_epoch, **kwargs):
         self.global_epoch = global_epoch
 
-        # Track Experts actually selected by at least one local training sample
-        # during this client's complete local-training phase.
+        # Track actual Top-k Expert selections across all local batches/epochs.
         self.active_experts = set()
+        self.expert_token_counts = [
+            0 for _ in range(int(self.args.model.get('num_experts', 0)))
+        ]
 
         self.model.to(self.device)
         self.global_model.to(self.device)
@@ -230,6 +233,7 @@ class Client():
             self.model.state_dict(),
             loss_dict,
             sorted(self.active_experts),
+            list(self.expert_token_counts),
         )
 
     def _algorithm(self, images, labels) -> Dict:
@@ -237,18 +241,28 @@ class Client():
 
         results = self.model(images)
 
-        # Record actual sparse Top-k routing decisions for this local batch.
-        # The set is accumulated across all batches and local epochs.
+        # Record actual sparse Top-k routing decisions.
+        # expert_indices has shape [batch_size, top_k]; flattening it counts
+        # every sample-to-Expert assignment (including both Top-k routes).
         if "expert_indices" in results:
-            active_in_batch = (
-                results["expert_indices"]
-                .detach()
-                .reshape(-1)
-                .unique()
-                .cpu()
-                .tolist()
+            expert_indices = (
+                results["expert_indices"].detach().reshape(-1)
             )
-            self.active_experts.update(int(idx) for idx in active_in_batch)
+
+            active_in_batch = (
+                expert_indices.unique().cpu().tolist()
+            )
+            self.active_experts.update(
+                int(idx) for idx in active_in_batch
+            )
+
+            if self.expert_token_counts:
+                batch_counts = torch.bincount(
+                    expert_indices.to(device="cpu", dtype=torch.long),
+                    minlength=len(self.expert_token_counts),
+                )
+                for expert_idx, count in enumerate(batch_counts.tolist()):
+                    self.expert_token_counts[expert_idx] += int(count)
 
         cls_loss = self.criterion(results["logit"], labels)
         losses["cls"] = cls_loss
@@ -257,16 +271,15 @@ class Client():
         if "aux_loss" in results:
             losses["moe_aux"] = results["aux_loss"]
 
-        # Original FedACG proximal regularization is retained for
-        # Backbone + Router only. Experts use activation-aware FedAvg:
-        # no FedACG lookahead, no FedACG momentum, and no FedACG proximal term.
+        # Scheme 2: FedACG proximal regularization applies to all modules,
+        # including Experts. global_model is the server's Lookahead model.
         if self.args.client.get('prox_loss'):
             prox_loss = 0
-            fixed_params = {n: p for n, p in self.global_model.named_parameters()}
+            fixed_params = {
+                n: p for n, p in self.global_model.named_parameters()
+            }
 
             for n, p in self.model.named_parameters():
-                if self._uses_moe_fedacg() and self._is_expert_parameter(n):
-                    continue
                 prox_loss += (
                     (p - fixed_params[n].detach()) ** 2
                 ).sum()
