@@ -1,4 +1,11 @@
 ## Server ##
 type: ServerM
+# Original FedACG momentum for Backbone and Router (unchanged).
 momentum: 0.85
 FedACG: True
+
+# Adaptive momentum is applied ONLY to Experts in MoE + FedACG.
+expert_momentum_high: 0.85
+expert_momentum_low: 0.30
+expert_momentum_threshold: 0.20
+expert_momentum_eps: 1e-12
