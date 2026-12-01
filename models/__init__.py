@@ -9,4 +9,7 @@ from models.MobileNet import *
 from models.SqueezeNet import *
 from models.ShuffleNet import *
 
+# Pure Switch Transformer (Top-2 routing)
+from models.switch_transformer import *
+
 from models.build import build_encoder
