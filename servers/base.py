@@ -58,6 +58,8 @@ class ServerM(Server):
         self.expert_global_momentum = {}
         self.expert_state_keys = {}
         self.expert_momentum_beta = {}
+        # Per-Expert EMA of cosine similarity; None means no valid observation yet.
+        self.expert_cosine_ema = {}
         self.expert_round = 0
         self.last_expert_stats = {}
 
@@ -72,8 +74,14 @@ class ServerM(Server):
             self.expert_momentum_low = float(
                 self.args.server.get("expert_momentum_low", 0.3)
             )
-            self.expert_momentum_threshold = float(
-                self.args.server.get("expert_momentum_threshold", 0.2)
+            self.expert_momentum_cosine_ema_decay = float(
+                self.args.server.get("expert_momentum_cosine_ema_decay", 0.8)
+            )
+            self.expert_momentum_down_threshold = float(
+                self.args.server.get("expert_momentum_down_threshold", -0.2)
+            )
+            self.expert_momentum_up_threshold = float(
+                self.args.server.get("expert_momentum_up_threshold", 0.2)
             )
             self.expert_momentum_eps = float(
                 self.args.server.get("expert_momentum_eps", 1e-12)
@@ -87,9 +95,19 @@ class ServerM(Server):
                     "Expert momentum must satisfy "
                     "0 <= expert_momentum_low <= expert_momentum_high < 1."
                 )
-            if not 0.0 <= self.expert_momentum_threshold <= 1.0:
+            if not 0.0 <= self.expert_momentum_cosine_ema_decay < 1.0:
                 raise ValueError(
-                    "expert_momentum_threshold must be in [0, 1]."
+                    "expert_momentum_cosine_ema_decay must be in [0, 1)."
+                )
+            if not (
+                -1.0
+                <= self.expert_momentum_down_threshold
+                < self.expert_momentum_up_threshold
+                <= 1.0
+            ):
+                raise ValueError(
+                    "Expert momentum hysteresis thresholds must satisfy "
+                    "-1 <= down_threshold < up_threshold <= 1."
                 )
             if self.expert_momentum_eps <= 0.0:
                 raise ValueError("expert_momentum_eps must be positive.")
@@ -138,6 +156,7 @@ class ServerM(Server):
                 self.expert_momentum_beta[expert_idx] = (
                     self.expert_momentum_high
                 )
+                self.expert_cosine_ema[expert_idx] = None
         else:
             # Preserve original full-model behavior for non-MoE FedACG / FedAvgM.
             all_keys = list(state_dict.keys())
@@ -196,18 +215,30 @@ class ServerM(Server):
         cosine = dot_product / (left_norm * right_norm)
         return max(-1.0, min(1.0, cosine))
 
-    def _next_expert_beta(self, beta_used, cosine):
+    def _next_expert_beta(self, beta_used, cosine_ema):
         """
-        One-round-lagged adaptive rule:
-          cosine < -threshold: use beta_low next round;
-          cosine > +threshold: use beta_high next round;
-          otherwise: retain beta_used (dead zone).
+        Scheme A: EMA-smoothed cosine + state-dependent hysteresis.
+
+        - While beta is high, lower it only when the smoothed cosine crosses
+          the negative down-threshold.
+        - While beta is low, restore it only when the smoothed cosine crosses
+          the positive up-threshold.
+        - Between the thresholds, retain the current state.
+        The returned beta is used from the NEXT communication round.
         """
-        if cosine is None:
+        if cosine_ema is None:
             return beta_used
-        if cosine < -self.expert_momentum_threshold:
-            return self.expert_momentum_low
-        if cosine > self.expert_momentum_threshold:
+
+        beta_midpoint = (
+            self.expert_momentum_high + self.expert_momentum_low
+        ) / 2.0
+
+        if beta_used >= beta_midpoint:
+            if cosine_ema < self.expert_momentum_down_threshold:
+                return self.expert_momentum_low
+            return beta_used
+
+        if cosine_ema > self.expert_momentum_up_threshold:
             return self.expert_momentum_high
         return beta_used
 
@@ -225,11 +256,16 @@ class ServerM(Server):
 
             cosine = stats["cosine"]
             cosine_text = "NA" if cosine is None else f"{cosine:.3f}"
+            cosine_ema = stats["cosine_ema"]
+            cosine_ema_text = (
+                "NA" if cosine_ema is None else f"{cosine_ema:.3f}"
+            )
             entries.append(
                 f"E{expert_idx}"
                 f"(active={stats['active_clients']},"
                 f"beta={stats['beta_used']:.2f}->{stats['beta_next']:.2f},"
                 f"cos={cosine_text},"
+                f"cos_ema={cosine_ema_text},"
                 f"delta={fmt(stats['delta_norm'])},"
                 f"old_m={fmt(stats['old_momentum_norm'])},"
                 f"new_m={fmt(stats['momentum_norm'])},"
@@ -369,6 +405,21 @@ class ServerM(Server):
                             old_momentum_norm,
                         )
 
+                        # Update the direction signal only when this round
+                        # provides a valid cosine observation. Invalid or
+                        # missing observations do not trigger beta changes.
+                        cosine_ema = self.expert_cosine_ema[expert_idx]
+                        if cosine is not None:
+                            if cosine_ema is None:
+                                cosine_ema = cosine
+                            else:
+                                decay = self.expert_momentum_cosine_ema_decay
+                                cosine_ema = (
+                                    decay * cosine_ema
+                                    + (1.0 - decay) * cosine
+                                )
+                            self.expert_cosine_ema[expert_idx] = cosine_ema
+
                         # Update with beta_used, the SAME coefficient used by
                         # this round's Expert Lookahead.
                         for key, expert_delta in zip(expert_keys, delta_tensors):
@@ -392,7 +443,11 @@ class ServerM(Server):
 
                         # Current delta is only available AFTER local training.
                         # Therefore this decision changes beta for NEXT round.
-                        beta_next = self._next_expert_beta(beta_used, cosine)
+                        beta_next = (
+                            self._next_expert_beta(beta_used, cosine_ema)
+                            if cosine is not None
+                            else beta_used
+                        )
                         self.expert_momentum_beta[expert_idx] = beta_next
 
                         adapted = abs(beta_next - beta_used) > 1e-12
@@ -405,16 +460,19 @@ class ServerM(Server):
                             "old_momentum_norm": old_momentum_norm,
                             "momentum_norm": new_momentum_norm,
                             "cosine": cosine,
+                            "cosine_ema": cosine_ema,
                             "update_momentum_ratio": update_momentum_ratio,
                         }
 
                         if adapted:
                             logger.info(
                                 "[ExpertMomentumAdapt] Round %d Expert %d: "
-                                "cosine=%.4f, beta %.2f -> %.2f",
+                                "cosine=%.4f, cosine_ema=%.4f, "
+                                "beta %.2f -> %.2f",
                                 self.expert_round,
                                 expert_idx,
                                 cosine,
+                                cosine_ema,
                                 beta_used,
                                 beta_next,
                             )
@@ -443,6 +501,7 @@ class ServerM(Server):
                             "old_momentum_norm": old_momentum_norm,
                             "momentum_norm": decayed_momentum_norm,
                             "cosine": None,
+                            "cosine_ema": self.expert_cosine_ema[expert_idx],
                             "update_momentum_ratio": None,
                         }
 
