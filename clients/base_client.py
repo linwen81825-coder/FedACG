@@ -103,6 +103,9 @@ class Client():
         weights = {
             "cls": self.args.client.ce_loss.weight,
         }
+
+        if self.args.client.get('switch_aux_loss'):
+            weights['switch_aux'] = self.args.client.switch_aux_loss.weight
         if self.args.client.get('prox_loss'):
             weights['prox'] = self.args.client.prox_loss.weight
 
@@ -196,6 +199,10 @@ class Client():
         results = self.model(images)
         cls_loss = self.criterion(results["logit"], labels)
         losses["cls"] = cls_loss
+
+        # Switch Transformer Top-2 routing load-balancing loss
+        if self.args.client.get('switch_aux_loss') and 'aux_loss' in results:
+            losses['switch_aux'] = results['aux_loss']
         ## Weight L2 loss
         if self.args.client.get('prox_loss'):
             prox_loss = 0
