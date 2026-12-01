@@ -1,0 +1,19 @@
+## Pure Switch Transformer for CIFAR-10 ##
+name: "SwitchTransformer"
+pretrained: False
+l2_norm: False
+
+# CIFAR-10: 32x32 images -> 8x8 patch tokens with patch_size=4
+patch_size: 4
+embed_dim: 256
+depth: 4
+num_heads: 8
+
+# Four experts, each token selects two experts
+num_experts: 4
+top_k: 2
+expert_hidden_dim: 512
+
+base_grid_size: 8
+dropout: 0.0
+attn_dropout: 0.0
