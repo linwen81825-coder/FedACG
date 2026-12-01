@@ -4,8 +4,10 @@ type: ServerM
 momentum: 0.85
 FedACG: True
 
-# Adaptive momentum is applied ONLY to Experts in MoE + FedACG.
+# Scheme A: EMA-smoothed cosine + hysteresis for Experts only.
 expert_momentum_high: 0.85
 expert_momentum_low: 0.30
-expert_momentum_threshold: 0.20
+expert_momentum_cosine_ema_decay: 0.80
+expert_momentum_down_threshold: -0.20
+expert_momentum_up_threshold: 0.20
 expert_momentum_eps: 1e-12
