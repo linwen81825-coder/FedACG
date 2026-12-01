@@ -4,7 +4,8 @@ ce_loss:
   weight: 1
 
 prox_loss:
-  weight: 1e-3 
+  weight: 1e-3
 
-
-  
+# Top-2 expert load-balancing auxiliary loss
+switch_aux_loss:
+  weight: 0.01
