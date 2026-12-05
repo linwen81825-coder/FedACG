@@ -132,6 +132,8 @@ class Client():
 
         self.model.to(self.device)
         self.global_model.to(self.device)
+        if hasattr(self.model, 'reset_expert_activation_counts'):
+            self.model.reset_expert_activation_counts()
         scaler = GradScaler()
         start = time.time()
         loss_meter = AverageMeter('Loss', ':.2f')
@@ -175,6 +177,10 @@ class Client():
         
         logger.info(f"[C{self.client_index}] End. Time: {end-start:.2f}s, Loss: {loss_meter.avg:.3f}")
 
+        expert_activation_counts = None
+        if hasattr(self.model, 'get_expert_activation_counts'):
+            expert_activation_counts = self.model.get_expert_activation_counts()
+
         self.model.to('cpu')
         self.global_model.to('cpu')
         loss_dict = {
@@ -190,7 +196,7 @@ class Client():
 
         gc.collect()
         
-        return self.model.state_dict(), loss_dict
+        return self.model.state_dict(), loss_dict, expert_activation_counts
     
 
     def _algorithm(self, images, labels, ) -> Dict:
