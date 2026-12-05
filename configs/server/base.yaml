@@ -1,4 +1,4 @@
 ## Server ##
 type: Server
 momentum: -1
-expert_activation_aggregation: True
+expert_activation_aggregation: False
