@@ -2,3 +2,4 @@
 type: ServerM
 momentum: 0.85
 FedACG: True
+expert_activation_aggregation: True
