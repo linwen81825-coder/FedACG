@@ -58,6 +58,13 @@ class TopKMoE(nn.Module):
 
         self.num_experts = num_experts
         self.top_k = top_k
+        # Count selected token-to-expert assignments during the current local round.
+        # Non-persistent buffers are excluded from state_dict/checkpoints.
+        self.register_buffer(
+            "_expert_activation_counts",
+            torch.zeros(num_experts, dtype=torch.long),
+            persistent=False,
+        )
         self.router = nn.Linear(embed_dim, num_experts)
 
         self.experts = nn.ModuleList([
@@ -71,6 +78,13 @@ class TopKMoE(nn.Module):
             for _ in range(num_experts)
         ])
 
+    @torch.no_grad()
+    def reset_activation_counts(self):
+        self._expert_activation_counts.zero_()
+
+    def get_activation_counts(self):
+        return self._expert_activation_counts.detach().cpu().clone()
+
     def forward(self, tokens):
         batch_size, num_tokens, embed_dim = tokens.shape
 
@@ -83,6 +97,15 @@ class TopKMoE(nn.Module):
             router_logits, k=self.top_k, dim=-1
         )
         topk_gates = F.softmax(topk_logits, dim=-1)
+
+        # Count every selected expert assignment (Top-2 contributes two counts/token).
+        with torch.no_grad():
+            self._expert_activation_counts.add_(
+                torch.bincount(
+                    topk_indices.detach().reshape(-1),
+                    minlength=self.num_experts,
+                )
+            )
 
         flat_tokens = tokens.reshape(-1, embed_dim)
         flat_indices = topk_indices.reshape(-1, self.top_k)
@@ -250,6 +273,17 @@ class SwitchTransformer(nn.Module):
 
         # Keep the layer count/output keys expected by the FedACG client.
         self.num_layers = depth + 2
+
+    @torch.no_grad()
+    def reset_expert_activation_counts(self):
+        for block in self.blocks:
+            block.moe.reset_activation_counts()
+
+    def get_expert_activation_counts(self):
+        # Shape: [num_moe_layers, num_experts], returned on CPU for client/server transfer.
+        return torch.stack(
+            [block.moe.get_activation_counts() for block in self.blocks], dim=0
+        )
 
     def _get_position_embedding(self, grid_h, grid_w):
         cls_position = self.pos_embed[:, :1, :]
