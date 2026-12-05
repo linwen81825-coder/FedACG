@@ -1,0 +1,4 @@
+## FedAvg with expert-activation-weighted MoE aggregation ##
+type: Server
+momentum: -1
+expert_activation_aggregation: True
