@@ -2,3 +2,4 @@
 type: Server
 momentum: -1
 expert_activation_aggregation: False
+expert_diagnostics_log_interval: 50
