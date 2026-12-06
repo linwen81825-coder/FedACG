@@ -2,3 +2,5 @@
 type: Client
 ce_loss:
   weight: 1
+switch_aux_loss:
+  weight: 0.01
