@@ -3,3 +3,4 @@ type: ServerM
 momentum: 0.85
 FedACG: True
 expert_activation_aggregation: True
+expert_diagnostics_log_interval: 50
