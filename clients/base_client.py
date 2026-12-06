@@ -178,8 +178,11 @@ class Client():
         logger.info(f"[C{self.client_index}] End. Time: {end-start:.2f}s, Loss: {loss_meter.avg:.3f}")
 
         expert_activation_counts = None
+        expert_router_stats = None
         if hasattr(self.model, 'get_expert_activation_counts'):
             expert_activation_counts = self.model.get_expert_activation_counts()
+        if hasattr(self.model, 'get_expert_router_stats'):
+            expert_router_stats = self.model.get_expert_router_stats()
 
         self.model.to('cpu')
         self.global_model.to('cpu')
@@ -196,7 +199,7 @@ class Client():
 
         gc.collect()
         
-        return self.model.state_dict(), loss_dict, expert_activation_counts
+        return self.model.state_dict(), loss_dict, expert_activation_counts, expert_router_stats
     
 
     def _algorithm(self, images, labels, ) -> Dict:
