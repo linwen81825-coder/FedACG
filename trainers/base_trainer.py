@@ -134,10 +134,104 @@ class Trainer():
                 setup_inputs['user'] = task['client_idx']
             client.setup(**setup_inputs)
             # Local Training
-            local_model, local_loss_dict, expert_activation_counts = client.local_train(global_epoch=task['global_epoch'])
-            result_queue.put((local_model, local_loss_dict, expert_activation_counts))
+            local_model, local_loss_dict, expert_activation_counts, expert_router_stats = client.local_train(global_epoch=task['global_epoch'])
+            result_queue.put((local_model, local_loss_dict, expert_activation_counts, expert_router_stats))
             if not self.args.multiprocessing:
                 break
+
+    def log_expert_diagnostics(self, epoch, activation_counts, router_stats):
+        """Log compact MoE diagnostics periodically; no per-round log spam."""
+        interval = int(self.args.server.get('expert_diagnostics_log_interval', 50))
+        should_log = (
+            interval > 0
+            and (
+                epoch == self.start_round
+                or (epoch + 1) % interval == 0
+                or epoch + 1 == self.global_rounds
+            )
+        )
+        if not should_log:
+            return
+
+        valid_counts = [item for item in activation_counts if item is not None]
+        if not valid_counts:
+            return
+
+        # [clients, MoE layers, experts]
+        counts = torch.stack(
+            [torch.as_tensor(item, dtype=torch.float64) for item in valid_counts], dim=0
+        )
+        if counts.ndim != 3:
+            logger.warning(
+                "[ExpertDiag] round=%d: unexpected activation-count shape %s",
+                epoch + 1, tuple(counts.shape)
+            )
+            return
+
+        total_counts = counts.sum(dim=0)  # [layers, experts]
+        num_layers, num_experts = total_counts.shape
+        layer_totals = total_counts.sum(dim=1, keepdim=True).clamp_min(1.0)
+        utilization = total_counts / layer_totals
+        if num_experts > 1:
+            entropy = -(
+                utilization * utilization.clamp_min(1e-12).log()
+            ).sum(dim=1) / float(np.log(num_experts))
+        else:
+            entropy = torch.ones(num_layers, dtype=torch.float64)
+
+        # Aggregate router probabilities across all participating clients/tokens.
+        valid_router_stats = [item for item in router_stats if item is not None]
+        router_importance = None
+        if valid_router_stats:
+            router_prob_sums = torch.stack([
+                torch.as_tensor(item["router_prob_sums"], dtype=torch.float64)
+                for item in valid_router_stats
+            ], dim=0).sum(dim=0)
+            router_token_counts = torch.stack([
+                torch.as_tensor(item["token_counts"], dtype=torch.float64)
+                for item in valid_router_stats
+            ], dim=0).sum(dim=0).clamp_min(1.0)
+            router_importance = router_prob_sums / router_token_counts.unsqueeze(-1)
+
+        logger.info(
+            "[ExpertDiag] round=%d clients=%d (Top-2 assignment counts)",
+            epoch + 1, len(valid_counts)
+        )
+        for layer_idx in range(num_layers):
+            counts_text = ",".join(str(int(v)) for v in total_counts[layer_idx].tolist())
+            util_text = ",".join(f"{100.0 * v:.1f}" for v in utilization[layer_idx].tolist())
+            if router_importance is not None and layer_idx < router_importance.shape[0]:
+                router_text = ",".join(
+                    f"{100.0 * v:.1f}" for v in router_importance[layer_idx].tolist()
+                )
+            else:
+                router_text = "n/a"
+
+            client_weight_parts = []
+            for expert_idx in range(num_experts):
+                per_client = counts[:, layer_idx, expert_idx]
+                total = per_client.sum()
+                if total > 0:
+                    weights = per_client / total
+                    max_weight = float(weights.max().item())
+                    effective_clients = float(
+                        (1.0 / weights.square().sum().clamp_min(1e-12)).item()
+                    )
+                    client_weight_parts.append(
+                        f"E{expert_idx}:max_w={max_weight:.2f},N_eff={effective_clients:.2f}"
+                    )
+                else:
+                    client_weight_parts.append(f"E{expert_idx}:inactive")
+
+            logger.info(
+                "[ExpertDiag] L%d counts=[%s] util=[%s]%% H=%.3f router_imp=[%s]%% client_weights={%s}",
+                layer_idx + 1,
+                counts_text,
+                util_text,
+                float(entropy[layer_idx].item()),
+                router_text,
+                "; ".join(client_weight_parts),
+            )
 
     def train(self) -> Dict:
 
@@ -176,6 +270,7 @@ class Trainer():
             local_loss_dicts = defaultdict(list)
             local_deltas = defaultdict(list)
             round_expert_activation_counts = []
+            round_expert_router_stats = []
 
             local_models = []
 
@@ -201,8 +296,9 @@ class Trainer():
                     task_queue.put(task_queue_input)
                     self.local_update(self.device, task_queue, result_queue)
 
-                    local_state_dict, local_loss_dict, expert_activation_counts = result_queue.get()
+                    local_state_dict, local_loss_dict, expert_activation_counts, expert_router_stats = result_queue.get()
                     round_expert_activation_counts.append(expert_activation_counts)
+                    round_expert_router_stats.append(expert_router_stats)
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
@@ -217,8 +313,9 @@ class Trainer():
                 for _ in range(len(selected_client_ids)):
                     # Retrieve results from the queue
                     result = result_queue.get()
-                    local_state_dict, local_loss_dict, expert_activation_counts = result
+                    local_state_dict, local_loss_dict, expert_activation_counts, expert_router_stats = result
                     round_expert_activation_counts.append(expert_activation_counts)
+                    round_expert_router_stats.append(expert_router_stats)
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
@@ -242,6 +339,10 @@ class Trainer():
                 expert_activation_counts=round_expert_activation_counts,
             )
             self.model.load_state_dict(updated_global_state_dict)
+
+            self.log_expert_diagnostics(
+                epoch, round_expert_activation_counts, round_expert_router_stats
+            )
 
             local_datasets = [DatasetSplit(self.datasets['train'], idxs=self.local_dataset_split_ids[client_id]) for client_id in selected_client_ids]
 
