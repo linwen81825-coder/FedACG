@@ -65,6 +65,17 @@ class TopKMoE(nn.Module):
             torch.zeros(num_experts, dtype=torch.long),
             persistent=False,
         )
+        # Sum of router probabilities and number of processed tokens, for diagnostics only.
+        self.register_buffer(
+            "_router_prob_sums",
+            torch.zeros(num_experts, dtype=torch.float64),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_router_token_count",
+            torch.zeros((), dtype=torch.long),
+            persistent=False,
+        )
         self.router = nn.Linear(embed_dim, num_experts)
 
         self.experts = nn.ModuleList([
@@ -81,15 +92,30 @@ class TopKMoE(nn.Module):
     @torch.no_grad()
     def reset_activation_counts(self):
         self._expert_activation_counts.zero_()
+        self._router_prob_sums.zero_()
+        self._router_token_count.zero_()
 
     def get_activation_counts(self):
         return self._expert_activation_counts.detach().cpu().clone()
+
+    def get_router_stats(self):
+        return (
+            self._router_prob_sums.detach().cpu().clone(),
+            int(self._router_token_count.item()),
+        )
 
     def forward(self, tokens):
         batch_size, num_tokens, embed_dim = tokens.shape
 
         router_logits = self.router(tokens)
         router_probs = F.softmax(router_logits, dim=-1)
+
+        # Accumulate mean-router-probability statistics without retaining computation graphs.
+        with torch.no_grad():
+            self._router_prob_sums.add_(
+                router_probs.detach().sum(dim=(0, 1)).to(dtype=self._router_prob_sums.dtype)
+            )
+            self._router_token_count.add_(batch_size * num_tokens)
 
         # Select two experts per token. Softmax over the selected logits
         # renormalizes the two routing weights so they sum to one.
@@ -284,6 +310,14 @@ class SwitchTransformer(nn.Module):
         return torch.stack(
             [block.moe.get_activation_counts() for block in self.blocks], dim=0
         )
+
+    def get_expert_router_stats(self):
+        # Router importance sums and token counts, each indexed by MoE layer.
+        layer_stats = [block.moe.get_router_stats() for block in self.blocks]
+        return {
+            "router_prob_sums": torch.stack([item[0] for item in layer_stats], dim=0),
+            "token_counts": torch.tensor([item[1] for item in layer_stats], dtype=torch.long),
+        }
 
     def _get_position_embedding(self, grid_h, grid_w):
         cls_position = self.pos_embed[:, :1, :]
