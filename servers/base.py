@@ -14,6 +14,7 @@ from typing import Callable, Dict, Tuple, Union, List
 
 
 from servers.build import SERVER_REGISTRY
+from servers.expert_momentum import ExpertMomentum
 
 @SERVER_REGISTRY.register()
 class Server():
@@ -31,7 +32,18 @@ class Server():
 
 @SERVER_REGISTRY.register()
 class ServerM(Server):    
-    
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.expert_momentum_mode = args.server.get('expert_momentum_mode', 'fixed')
+        if self.expert_momentum_mode not in ('fixed', 'direct', 'ema'):
+            raise ValueError('expert_momentum_mode must be fixed, direct, or ema')
+        if self.expert_momentum_mode != 'fixed' and (
+            not args.server.get('FedACG') or not args.server.momentum > 0
+        ):
+            raise ValueError('Adaptive expert momentum requires FedACG with positive momentum')
+        self.expert_momentum = None
+
     def set_momentum(self, model):
 
         global_delta = copy.deepcopy(model.state_dict())
@@ -45,12 +57,19 @@ class ServerM(Server):
         self.global_delta = global_delta
         self.global_momentum = global_momentum
 
+        if self.expert_momentum_mode != 'fixed':
+            self.expert_momentum = ExpertMomentum(model, self.args.server)
+
+    def _momentum_coefficient(self, param_key):
+        if self.expert_momentum is None:
+            return self.args.server.momentum
+        return self.expert_momentum.coefficient(param_key)
 
     @torch.no_grad()
     def FedACG_lookahead(self, model):
         sending_model_dict = copy.deepcopy(model.state_dict())
         for key in self.global_momentum.keys():
-            sending_model_dict[key] += self.args.server.momentum * self.global_momentum[key]
+            sending_model_dict[key] += self._momentum_coefficient(key) * self.global_momentum[key]
 
         model.load_state_dict(sending_model_dict)
         return copy.deepcopy(model)
@@ -68,7 +87,14 @@ class ServerM(Server):
                     
             for param_key in local_deltas:
                 self.global_delta[param_key] = sum(local_deltas[param_key])/C
-                self.global_momentum[param_key] = self.args.server.momentum * self.global_momentum[param_key] + self.global_delta[param_key]
+                coefficient = self._momentum_coefficient(param_key)
+                self.global_momentum[param_key] = (
+                    coefficient * self.global_momentum[param_key] + self.global_delta[param_key]
+                )
+
+            # These coefficients take effect at the next round's lookahead.
+            if self.expert_momentum is not None:
+                self.expert_momentum.update(self.global_delta, self.global_momentum)
             
 
         return local_weights
