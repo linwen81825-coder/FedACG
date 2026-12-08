@@ -3,7 +3,10 @@ type: ServerM
 momentum: 0.85
 FedACG: True
 
-# fixed: original FedACG; direct: per-expert cosine; ema: smoothed conflict.
+# fixed: original FedACG; direct/ema: conflict with previous-round momentum.
+# direct: per-expert cosine; ema: smoothed conflict.
 expert_momentum_mode: fixed
 expert_momentum_ema_decay: 0.8
 expert_momentum_ema_strength: 0.5
+# Windowed diagnostic summaries for adaptive modes; 0 disables logging.
+expert_momentum_log_interval: 50
