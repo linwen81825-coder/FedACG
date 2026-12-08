@@ -19,6 +19,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 from clients.build import CLIENT_REGISTRY
+from models.expert_parameters import switch_expert_parameter_keys
 
 
 @CLIENT_REGISTRY.register()
@@ -28,6 +29,11 @@ class Client():
         self.args = args
         self.client_index = client_index
         self.model = model
+        self.expert_fedavg_keys = (
+            switch_expert_parameter_keys(model)
+            if args.server.get('expert_momentum_mode', 'fixed') == 'fedavg'
+            else frozenset()
+        )
         self.global_model =  copy.deepcopy(model)
         for par in self.global_model.parameters():
             par.requires_grad = False
@@ -208,6 +214,9 @@ class Client():
             prox_loss = 0
             fixed_params = {n:p for n,p in self.global_model.named_parameters()}
             for n, p in self.model.named_parameters():
+                if n in self.expert_fedavg_keys:
+                    # In the hybrid mode, only shared parameters use FedACG prox.
+                    continue
                 prox_loss += ((p-fixed_params[n].detach())**2).sum()  
             losses["prox"] = prox_loss
 

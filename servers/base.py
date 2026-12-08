@@ -15,6 +15,10 @@ from typing import Callable, Dict, Tuple, Union, List
 
 from servers.build import SERVER_REGISTRY
 from servers.expert_momentum import ExpertMomentum
+from models.expert_parameters import switch_expert_parameter_keys
+import logging
+
+logger = logging.getLogger(__name__)
 
 @SERVER_REGISTRY.register()
 class Server():
@@ -36,15 +40,33 @@ class ServerM(Server):
     def __init__(self, args):
         super().__init__(args)
         self.expert_momentum_mode = args.server.get('expert_momentum_mode', 'fixed')
-        if self.expert_momentum_mode not in ('fixed', 'direct', 'ema'):
-            raise ValueError('expert_momentum_mode must be fixed, direct, or ema')
+        if self.expert_momentum_mode not in ('fixed', 'direct', 'ema', 'fedavg'):
+            raise ValueError('expert_momentum_mode must be fixed, direct, ema, or fedavg')
         if self.expert_momentum_mode != 'fixed' and (
             not args.server.get('FedACG') or not args.server.momentum > 0
         ):
-            raise ValueError('Adaptive expert momentum requires FedACG with positive momentum')
+            raise ValueError('Non-fixed expert momentum modes require FedACG with positive momentum')
         self.expert_momentum = None
+        self.expert_fedavg_keys = frozenset()
 
     def set_momentum(self, model):
+
+        if self.expert_momentum_mode == 'fedavg':
+            self.expert_fedavg_keys = switch_expert_parameter_keys(model)
+            # FedAvg experts have neither a server momentum buffer nor lookahead.
+            shared_state = {
+                key: value for key, value in model.state_dict().items()
+                if key not in self.expert_fedavg_keys
+            }
+            self.global_delta = {key: torch.zeros_like(value)
+                                 for key, value in shared_state.items()}
+            self.global_momentum = {key: torch.zeros_like(value)
+                                    for key, value in shared_state.items()}
+            logger.info(
+                'Hybrid FedACG/FedAvg: expert_tensors=%d shared_state_tensors=%d shared_beta=%.4f',
+                len(self.expert_fedavg_keys), len(shared_state), self.args.server.momentum,
+            )
+            return
 
         global_delta = copy.deepcopy(model.state_dict())
         for key in global_delta.keys():
@@ -64,6 +86,8 @@ class ServerM(Server):
             )
 
     def _momentum_coefficient(self, param_key):
+        if param_key in self.expert_fedavg_keys:
+            return 0.0
         if self.expert_momentum is None:
             return self.args.server.momentum
         return self.expert_momentum.coefficient(param_key)
@@ -96,6 +120,9 @@ class ServerM(Server):
                 self.expert_momentum.update(self.global_delta, self.global_momentum)
 
             for param_key in local_deltas:
+                if param_key in self.expert_fedavg_keys:
+                    # Already averaged in local_weights; no server momentum.
+                    continue
                 if self.expert_momentum is None:
                     self.global_delta[param_key] = sum(local_deltas[param_key])/C
                 # The adjusted expert coefficient is used for this momentum
