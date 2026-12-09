@@ -54,6 +54,13 @@ class Trainer():
         self.args = args
         self.device = device
         self.model = model
+        self.frozen_ablation_keys = frozenset()
+        ablation_mode = args.get('ablation', {}).get('train', 'all')
+        if ablation_mode != 'all':
+            from models.expert_ablation import configure_freezing
+            if args.get('load_model_path'):
+                raise ValueError('Freeze ablation must start from the same random initialization, not resume')
+            self.frozen_ablation_keys = configure_freezing(self.model, ablation_mode)
 
         self.checkpoint_path = Path(self.args.checkpoint_path)
         mode = self.args.split.mode 
@@ -232,6 +239,10 @@ class Trainer():
             # Server-side
             updated_global_state_dict = self.server.aggregate(local_weights, local_deltas,
                                                               selected_client_ids, copy.deepcopy(global_state_dict), current_lr)
+            if self.frozen_ablation_keys:
+                from models.expert_ablation import preserve_frozen_state
+                preserve_frozen_state(updated_global_state_dict, prev_model_weight,
+                                      self.server, self.frozen_ablation_keys)
             self.model.load_state_dict(updated_global_state_dict)
 
             local_datasets = [DatasetSplit(self.datasets['train'], idxs=self.local_dataset_split_ids[client_id]) for client_id in selected_client_ids]

@@ -53,6 +53,11 @@ eval:
 
 analysis: False
 
+# Expert contribution ablation (defaults preserve the original training).
+ablation:
+  train: all  # all, freeze_experts, freeze_shared
+  checkpoint: null  # set to an existing .pt file for evaluation only
+
 
 defaults:
   - trainer: base

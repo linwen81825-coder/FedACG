@@ -56,6 +56,17 @@ def main(args : DictConfig) -> None:
     print("device", device)
 
     model = build_encoder(args)
+    # Checkpoint ablation does not allocate clients or enter federated training.
+    if args.ablation.checkpoint is not None:
+        from models.expert_ablation import evaluate_checkpoint
+        if args.ablation.train != 'all' or args.load_model_path:
+            raise ValueError('Checkpoint ablation is evaluation only; do not combine with training/resume ablation')
+        test_dataset = build_dataset(args, train=False)
+        test_loader = DataLoader(test_dataset, batch_size=(args.evaler.batch_size if args.evaler.batch_size > 0 else args.batch_size),
+                                 shuffle=False, num_workers=args.num_workers)
+        evaluate_checkpoint(model, args.ablation.checkpoint, test_loader, device)
+        return
+
     client_type = get_client_type(args)
     server = build_server(args)
     datasets = build_datasets(args)
