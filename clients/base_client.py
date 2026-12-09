@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 from clients.build import CLIENT_REGISTRY
 from models.expert_parameters import switch_expert_parameter_keys
+from clients.expert_lr import expert_optimizer_params, ExpertLRDiagnostics, validate_expert_lr_options
 
 
 @CLIENT_REGISTRY.register()
@@ -32,6 +33,12 @@ class Client():
         self.expert_fedavg_keys = (
             switch_expert_parameter_keys(model)
             if args.server.get('expert_momentum_mode', 'fixed') == 'fedavg'
+            else frozenset()
+        )
+        self.expert_lr_multiplier, self.expert_lr_log_interval = validate_expert_lr_options(args.trainer)
+        self.expert_lr_keys = (
+            switch_expert_parameter_keys(model)
+            if self.expert_lr_multiplier != 1.0 or self.expert_lr_log_interval > 0
             else frozenset()
         )
         self.global_model =  copy.deepcopy(model)
@@ -58,11 +65,21 @@ class Client():
         self.loader =  DataLoader(local_dataset, batch_size=self.args.batch_size, sampler=train_sampler, shuffle=train_sampler is None,
                                    num_workers=self.args.num_workers, pin_memory=self.args.pin_memory)
         
-        self.optimizer = torch.optim.SGD(self.model.parameters(), lr=local_lr, momentum=self.args.optimizer.momentum,
+        optimizer_params = expert_optimizer_params(
+            self.model, self.expert_lr_keys, local_lr, self.expert_lr_multiplier
+        )
+        self.optimizer = torch.optim.SGD(optimizer_params, lr=local_lr, momentum=self.args.optimizer.momentum,
                                    weight_decay=self.args.optimizer.wd)
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer=self.optimizer, 
                                                      lr_lambda=lambda epoch: self.args.trainer.local_lr_decay ** epoch)
     
+        self.expert_lr_diagnostics = None
+        interval = self.expert_lr_log_interval
+        if interval and (global_epoch == 0 or (global_epoch + 1) % interval == 0
+                         or global_epoch + 1 == self.args.trainer.global_rounds):
+            self.expert_lr_diagnostics = ExpertLRDiagnostics(
+                self.model, self.expert_lr_keys, local_lr, self.expert_lr_multiplier
+            )
         self.trainer = trainer
         self.num_layers = self.model.num_layers
         self.class_counts = np.sort([*local_dataset.class_dict.values()])[::-1]
@@ -144,6 +161,9 @@ class Client():
         time_meter = AverageMeter('BatchTime', ':3.1f')
 
         self.weights = self.get_weights(epoch=global_epoch)
+        diagnostics = self.expert_lr_diagnostics
+        if diagnostics is not None:
+            diagnostics.start(self.model)
 
         if global_epoch % 50 == 0:
             print(self.weights)
@@ -166,6 +186,8 @@ class Client():
                 try:
                     scaler.scale(loss).backward()
                     scaler.unscale_(self.optimizer)
+                    if diagnostics is not None:
+                        diagnostics.record_gradients(self.model)
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), 10)
                     scaler.step(self.optimizer)
                     scaler.update()
@@ -183,6 +205,9 @@ class Client():
 
         self.model.to('cpu')
         self.global_model.to('cpu')
+        if diagnostics is not None:
+            diagnostics.finish(self.model, self.global_model, global_epoch, self.client_index)
+            self.expert_lr_diagnostics = None
         loss_dict = {
             f'loss/{self.args.dataset.name}': loss_meter.avg,
         }

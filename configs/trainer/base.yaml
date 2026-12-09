@@ -5,6 +5,10 @@ participation_rate: 0.05
 # batch_size: 50
 local_lr_decay: 0.998
 local_lr: 0.1
+# Experts use local_lr * this multiplier, with the same round/epoch decay.
+expert_lr_multiplier: 1.0
+# Diagnostics on round 1, every N rounds, and the final round; 0 disables.
+expert_lr_log_interval: 0
 local_epochs: 5
 global_lr: 1.0
 global_rounds: 1000
