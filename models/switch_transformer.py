@@ -125,7 +125,11 @@ class TopKMoE(nn.Module):
         flat_indices = topk_indices.reshape(-1, self.top_k)
         flat_gates = topk_gates.reshape(-1, self.top_k)
 
-        combined = torch.zeros_like(flat_tokens)
+        # Attention context may be FP16/BF16 under AMP, while softmax
+        # routing gates are FP32. Accumulate in the promoted dtype.
+        combined = torch.zeros_like(
+            flat_tokens, dtype=torch.promote_types(flat_tokens.dtype, flat_gates.dtype)
+        )
         # Only the final FFN MoE has classifiers. Predict from selected CLS
         # expert outputs before the residual can bypass the classification path.
         logits = (tokens.new_zeros((batch_size, self.num_classes))
@@ -145,7 +149,7 @@ class TopKMoE(nn.Module):
             weighted_outputs = expert_outputs * expert_gates
 
             combined = combined.index_add(
-                0, token_indices, weighted_outputs
+                0, token_indices, weighted_outputs.to(combined.dtype)
             )
             if logits is not None:
                 cls_mask = token_indices.remainder(num_tokens) == 0

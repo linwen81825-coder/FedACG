@@ -1,4 +1,4 @@
-"""CPU checks for opt-in expert classification and attention projections."""
+"""CPU and optional CUDA AMP checks for expert function transfer."""
 import unittest
 
 import torch
@@ -6,7 +6,7 @@ import torch.nn.functional as F
 
 from models.expert_ablation import configure_freezing, zero_expert_output
 from models.expert_parameters import switch_expert_parameter_keys
-from models.switch_transformer import SwitchTransformer, ExpertOutputAttention
+from models.switch_transformer import SwitchTransformer, ExpertOutputAttention, TopKMoE
 
 
 class ExpertFunctionTransferTests(unittest.TestCase):
@@ -85,6 +85,50 @@ class ExpertFunctionTransferTests(unittest.TestCase):
                         self.assertTrue(changed & heads)
                     if attention:
                         self.assertTrue(changed & projections)
+
+
+    def test_mixed_dtype_expert_accumulation(self):
+        class FloatRouter(torch.nn.Module):
+            def forward(self, tokens):
+                return tokens[..., :4].float()
+
+        # Reproduce Half context + Float gates without requiring CUDA.
+        moe = TopKMoE(embed_dim=8, num_experts=4, top_k=2,
+                      projection_only=True)
+        moe.router = FloatRouter()
+        moe.experts = torch.nn.ModuleList([torch.nn.Identity() for _ in range(4)])
+        tokens = torch.randn(2, 5, 8).half()
+        combined, aux = moe(tokens)
+        self.assertEqual(combined.dtype, torch.float32)
+        self.assertTrue(torch.allclose(combined, tokens.float(), atol=1e-6))
+        self.assertTrue(torch.isfinite(aux))
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required for AMP integration')
+    def test_cuda_amp_attention_and_classifier(self):
+        for classifier, attention in ((False, True), (True, False), (True, True)):
+            for freeze in (False, True):
+                with self.subTest(classifier=classifier, attention=attention, freeze=freeze):
+                    model = self.model(classifier, attention).cuda()
+                    expert_keys = switch_expert_parameter_keys(model)
+                    if freeze:
+                        configure_freezing(model, 'freeze_experts')
+                    before = {k: p.detach().clone() for k, p in model.named_parameters()}
+                    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+                    with torch.cuda.amp.autocast():
+                        out = model(torch.randn(2, 3, 8, 8, device='cuda'))
+                        loss = F.cross_entropy(
+                            out['logit'], torch.tensor([0, 1], device='cuda')
+                        ) + 0.01 * out['aux_loss']
+                    self.assertTrue(torch.isfinite(loss))
+                    loss.backward()
+                    optimizer.step()
+                    changed = {k for k, p in model.named_parameters()
+                               if not torch.equal(before[k], p)}
+                    self.assertTrue(changed - expert_keys)
+                    if freeze:
+                        self.assertFalse(changed & expert_keys)
+                    else:
+                        self.assertTrue(changed & expert_keys)
 
 
 if __name__ == '__main__':
