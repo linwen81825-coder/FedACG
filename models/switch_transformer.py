@@ -4,6 +4,8 @@ This implementation uses Top-2 routing over four experts by default.
 Unlike the original Switch Transformer paper's Top-1 routing, this is a
 Top-2 sparse-MoE variant requested for the FedACG CIFAR-10 experiment.
 """
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -142,8 +144,13 @@ class SwitchTransformerBlock(nn.Module):
         expert_hidden_dim=512,
         dropout=0.0,
         attn_dropout=0.0,
+        moe_output_scale=1.0,
     ):
         super().__init__()
+
+        self.moe_output_scale = float(moe_output_scale)
+        if not math.isfinite(self.moe_output_scale) or self.moe_output_scale <= 0:
+            raise ValueError("moe_output_scale must be finite and positive")
 
         self.norm1 = nn.LayerNorm(embed_dim)
         self.attention = nn.MultiheadAttention(
@@ -175,7 +182,11 @@ class SwitchTransformerBlock(nn.Module):
         tokens = tokens + self.attention_dropout(attention_out)
 
         moe_out, aux_loss = self.moe(self.norm2(tokens))
-        tokens = tokens + self.moe_dropout(moe_out)
+        moe_branch = self.moe_dropout(moe_out)
+        # Scale only the MoE residual branch; preserve the original path at 1.0.
+        if self.moe_output_scale != 1.0:
+            moe_branch = moe_branch * self.moe_output_scale
+        tokens = tokens + moe_branch
 
         return tokens, aux_loss
 
@@ -199,6 +210,7 @@ class SwitchTransformer(nn.Module):
         dropout=0.0,
         attn_dropout=0.0,
         l2_norm=False,
+        moe_output_scale=1.0,
         **kwargs,
     ):
         super().__init__()
@@ -241,6 +253,7 @@ class SwitchTransformer(nn.Module):
                 expert_hidden_dim=expert_hidden_dim,
                 dropout=dropout,
                 attn_dropout=attn_dropout,
+                moe_output_scale=moe_output_scale,
             )
             for _ in range(depth)
         ])

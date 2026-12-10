@@ -13,6 +13,8 @@ num_heads: 8
 num_experts: 4
 top_k: 2
 expert_hidden_dim: 512
+# MoE residual branch: x + moe_output_scale * MoE(LN(x)).
+moe_output_scale: 1.0
 
 base_grid_size: 8
 dropout: 0.0
