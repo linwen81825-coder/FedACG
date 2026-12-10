@@ -60,14 +60,16 @@ def moe_layers(model):
 
 
 def zero_expert_output(module, inputs, output):
-    """Disable the MoE branch, not the residual or attention branch."""
-    combined, aux_loss = output
+    """Disable routed expert outputs (including expert logits when present)."""
+    combined, aux_loss = output[:2]
+    if len(output) == 3:
+        return torch.zeros_like(combined), aux_loss, torch.zeros_like(output[2])
     return torch.zeros_like(combined), aux_loss
 
 
 @torch.no_grad()
 def average_experts(model):
-    """Within each MoE layer, replace every expert with the same mean MLP."""
+    """Within each MoE layer, replace every expert with the same mean expert weights."""
     for layer in moe_layers(model):
         states = [expert.state_dict() for expert in layer.experts]
         mean_state = {

@@ -40,6 +40,25 @@ class PatchEmbedding(nn.Module):
         return tokens, grid_h, grid_w
 
 
+class ExpertWithClassifier(nn.Module):
+    """One FFN expert and its own classifier for selected CLS tokens."""
+
+    def __init__(self, ffn, embed_dim, num_classes):
+        super().__init__()
+        self.ffn = ffn
+        self.head = nn.Linear(embed_dim, num_classes)
+
+    def forward(self, tokens):
+        return self.ffn(tokens)
+
+    def classify(self, features, l2_norm=False):
+        if l2_norm:
+            return F.linear(F.normalize(features, dim=-1),
+                            F.normalize(self.head.weight, dim=-1),
+                            self.head.bias)
+        return self.head(features)
+
+
 class TopKMoE(nn.Module):
     """Sparse Mixture-of-Experts layer with Top-K routing."""
 
@@ -50,8 +69,14 @@ class TopKMoE(nn.Module):
         num_experts=4,
         top_k=2,
         dropout=0.0,
+        projection_only=False,
+        num_classes=None,
     ):
         super().__init__()
+
+        if projection_only and num_classes is not None:
+            raise ValueError("Projection experts cannot have classification heads")
+        self.num_classes = num_classes
 
         if num_experts < 1:
             raise ValueError("num_experts must be >= 1")
@@ -62,18 +87,28 @@ class TopKMoE(nn.Module):
         self.top_k = top_k
         self.router = nn.Linear(embed_dim, num_experts)
 
-        self.experts = nn.ModuleList([
-            nn.Sequential(
-                nn.Linear(embed_dim, hidden_dim),
-                nn.GELU(),
-                nn.Dropout(dropout),
-                nn.Linear(hidden_dim, embed_dim),
-                nn.Dropout(dropout),
-            )
-            for _ in range(num_experts)
-        ])
+        if projection_only:
+            self.experts = nn.ModuleList([
+                nn.Linear(embed_dim, embed_dim) for _ in range(num_experts)
+            ])
+        else:
+            self.experts = nn.ModuleList([
+                nn.Sequential(
+                    nn.Linear(embed_dim, hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim, embed_dim),
+                    nn.Dropout(dropout),
+                )
+                for _ in range(num_experts)
+            ])
+            if num_classes is not None:
+                self.experts = nn.ModuleList([
+                    ExpertWithClassifier(ffn, embed_dim, num_classes)
+                    for ffn in self.experts
+                ])
 
-    def forward(self, tokens):
+    def forward(self, tokens, logit_detach=False, l2_norm=False):
         batch_size, num_tokens, embed_dim = tokens.shape
 
         router_logits = self.router(tokens)
@@ -91,6 +126,10 @@ class TopKMoE(nn.Module):
         flat_gates = topk_gates.reshape(-1, self.top_k)
 
         combined = torch.zeros_like(flat_tokens)
+        # Only the final FFN MoE has classifiers. Predict from selected CLS
+        # expert outputs before the residual can bypass the classification path.
+        logits = (tokens.new_zeros((batch_size, self.num_classes))
+                  if self.num_classes is not None else None)
 
         # Dispatch each token to each of its selected experts and combine
         # the two expert outputs using the normalized routing weights.
@@ -108,6 +147,19 @@ class TopKMoE(nn.Module):
             combined = combined.index_add(
                 0, token_indices, weighted_outputs
             )
+            if logits is not None:
+                cls_mask = token_indices.remainder(num_tokens) == 0
+                cls_ids = token_indices[cls_mask] // num_tokens
+                if cls_ids.numel() > 0:
+                    cls_features = expert_outputs[cls_mask]
+                    cls_gates = expert_gates[cls_mask]
+                    if logit_detach:
+                        cls_features = cls_features.detach()
+                        cls_gates = cls_gates.detach()
+                    scores = expert.classify(cls_features, l2_norm)
+                    logits = logits.index_add(
+                        0, cls_ids, (scores * cls_gates).to(logits.dtype)
+                    )
 
         combined = combined.reshape(
             batch_size, num_tokens, embed_dim
@@ -129,7 +181,44 @@ class TopKMoE(nn.Module):
             expert_load * router_importance
         )
 
+        if logits is not None:
+            return combined, aux_loss, logits
         return combined, aux_loss
+
+
+class ExpertOutputAttention(nn.Module):
+    """Shared Q/K/V and attention, with a sparse expert output projection."""
+
+    def __init__(self, embed_dim, num_heads, num_experts, top_k, attn_dropout):
+        super().__init__()
+        if embed_dim % num_heads:
+            raise ValueError("embed_dim must be divisible by num_heads")
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+        self.attn_dropout = attn_dropout
+        self.qkv = nn.Linear(embed_dim, 3 * embed_dim)
+        nn.init.xavier_uniform_(self.qkv.weight)
+        nn.init.zeros_(self.qkv.bias)
+        self.output_moe = TopKMoE(
+            embed_dim=embed_dim, num_experts=num_experts, top_k=top_k,
+            projection_only=True,
+        )
+
+    def forward(self, tokens):
+        batch, length, dim = tokens.shape
+        qkv = self.qkv(tokens).reshape(batch, length, 3, self.num_heads,
+                                      self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        dropout = self.attn_dropout if self.training else 0.0
+        if hasattr(F, "scaled_dot_product_attention"):
+            context = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout)
+        else:
+            scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            weights = F.dropout(F.softmax(scores, dim=-1), p=dropout,
+                                training=self.training)
+            context = weights @ v
+        context = context.transpose(1, 2).reshape(batch, length, dim)
+        return self.output_moe(context)
 
 
 class SwitchTransformerBlock(nn.Module):
@@ -145,20 +234,29 @@ class SwitchTransformerBlock(nn.Module):
         dropout=0.0,
         attn_dropout=0.0,
         moe_output_scale=1.0,
+        expert_attention_output=False,
+        expert_num_classes=None,
     ):
         super().__init__()
+        self.expert_attention_output = expert_attention_output
+        self.expert_num_classes = expert_num_classes
 
         self.moe_output_scale = float(moe_output_scale)
         if not math.isfinite(self.moe_output_scale) or self.moe_output_scale <= 0:
             raise ValueError("moe_output_scale must be finite and positive")
 
         self.norm1 = nn.LayerNorm(embed_dim)
-        self.attention = nn.MultiheadAttention(
-            embed_dim=embed_dim,
-            num_heads=num_heads,
-            dropout=attn_dropout,
-            batch_first=True,
-        )
+        if expert_attention_output:
+            self.attention = ExpertOutputAttention(
+                embed_dim, num_heads, num_experts, top_k, attn_dropout
+            )
+        else:
+            self.attention = nn.MultiheadAttention(
+                embed_dim=embed_dim,
+                num_heads=num_heads,
+                dropout=attn_dropout,
+                batch_first=True,
+            )
         self.attention_dropout = nn.Dropout(dropout)
 
         self.norm2 = nn.LayerNorm(embed_dim)
@@ -168,26 +266,36 @@ class SwitchTransformerBlock(nn.Module):
             num_experts=num_experts,
             top_k=top_k,
             dropout=dropout,
+            num_classes=expert_num_classes,
         )
         self.moe_dropout = nn.Dropout(dropout)
 
-    def forward(self, tokens):
+    def forward(self, tokens, logit_detach=False, l2_norm=False):
         normalized = self.norm1(tokens)
-        attention_out, _ = self.attention(
-            normalized,
-            normalized,
-            normalized,
-            need_weights=False,
-        )
+        if self.expert_attention_output:
+            attention_out, attention_aux = self.attention(normalized)
+        else:
+            attention_out, _ = self.attention(
+                normalized,
+                normalized,
+                normalized,
+                need_weights=False,
+            )
         tokens = tokens + self.attention_dropout(attention_out)
 
-        moe_out, aux_loss = self.moe(self.norm2(tokens))
+        moe_result = self.moe(self.norm2(tokens), logit_detach, l2_norm)
+        moe_out, aux_loss = moe_result[:2]
+        if self.expert_attention_output:
+            # Same aux coefficient: average over the two routers per block.
+            aux_loss = (attention_aux + aux_loss) / 2.0
         moe_branch = self.moe_dropout(moe_out)
         # Scale only the MoE residual branch; preserve the original path at 1.0.
         if self.moe_output_scale != 1.0:
             moe_branch = moe_branch * self.moe_output_scale
         tokens = tokens + moe_branch
 
+        if self.expert_num_classes is not None:
+            return tokens, aux_loss, moe_result[2]
         return tokens, aux_loss
 
 
@@ -211,6 +319,8 @@ class SwitchTransformer(nn.Module):
         attn_dropout=0.0,
         l2_norm=False,
         moe_output_scale=1.0,
+        expert_classifier=False,
+        expert_attention_output=False,
         **kwargs,
     ):
         super().__init__()
@@ -225,6 +335,7 @@ class SwitchTransformer(nn.Module):
         self.base_grid_size = base_grid_size
         self.l2_norm = l2_norm
         self.logit_detach = False
+        self.expert_classifier = expert_classifier
 
         self.patch_embed = PatchEmbedding(
             patch_size=patch_size,
@@ -254,12 +365,15 @@ class SwitchTransformer(nn.Module):
                 dropout=dropout,
                 attn_dropout=attn_dropout,
                 moe_output_scale=moe_output_scale,
+                expert_attention_output=expert_attention_output,
+                expert_num_classes=(num_classes if expert_classifier and
+                                    i == depth - 1 else None),
             )
-            for _ in range(depth)
+            for i in range(depth)
         ])
 
         self.norm = nn.LayerNorm(embed_dim)
-        self.head = nn.Linear(embed_dim, num_classes)
+        self.head = None if expert_classifier else nn.Linear(embed_dim, num_classes)
 
         # Keep the layer count/output keys expected by the FedACG client.
         self.num_layers = depth + 2
@@ -308,7 +422,12 @@ class SwitchTransformer(nn.Module):
         auxiliary_losses = []
 
         for block_index, block in enumerate(self.blocks):
-            tokens, aux_loss = block(tokens)
+            if self.expert_classifier and block_index == self.depth - 1:
+                tokens, aux_loss, expert_logits = block(
+                    tokens, self.logit_detach, self.l2_norm
+                )
+            else:
+                tokens, aux_loss = block(tokens)
             auxiliary_losses.append(aux_loss)
             results["layer{}".format(block_index + 1)] = tokens
 
@@ -319,7 +438,9 @@ class SwitchTransformer(nn.Module):
             feature.detach() if self.logit_detach else feature
         )
 
-        if self.l2_norm:
+        if self.expert_classifier:
+            logits = expert_logits
+        elif self.l2_norm:
             classifier_input = F.normalize(classifier_input, dim=-1)
             normalized_weight = F.normalize(self.head.weight, dim=-1)
             logits = F.linear(
