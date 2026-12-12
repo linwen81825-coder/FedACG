@@ -15,6 +15,7 @@ from typing import Callable, Dict, Tuple, Union, List
 
 from servers.build import SERVER_REGISTRY
 from servers.expert_momentum import ExpertMomentum
+from servers.expert_consensus import ExpertConsensus
 from models.expert_parameters import switch_expert_parameter_keys
 import logging
 
@@ -40,12 +41,18 @@ class ServerM(Server):
     def __init__(self, args):
         super().__init__(args)
         self.expert_momentum_mode = args.server.get('expert_momentum_mode', 'fixed')
-        if self.expert_momentum_mode not in ('fixed', 'direct', 'ema', 'fedavg'):
-            raise ValueError('expert_momentum_mode must be fixed, direct, ema, or fedavg')
-        if self.expert_momentum_mode != 'fixed' and (
+        aggregation = args.server.get('expert_aggregation', 'equal')
+        if aggregation not in ('equal', 'consensus'):
+            raise ValueError('expert_aggregation must be equal or consensus')
+        if aggregation == 'consensus' and self.expert_momentum_mode not in ('fixed', 'consensus'):
+            raise ValueError('consensus aggregation requires fixed or consensus momentum')
+        self.consensus = aggregation == 'consensus' or self.expert_momentum_mode == 'consensus'
+        if self.expert_momentum_mode not in ('fixed', 'direct', 'ema', 'fedavg', 'consensus'):
+            raise ValueError('expert_momentum_mode must be fixed, direct, ema, fedavg or consensus')
+        if (self.consensus or self.expert_momentum_mode != 'fixed') and (
             not args.server.get('FedACG') or not args.server.momentum > 0
         ):
-            raise ValueError('Non-fixed expert momentum modes require FedACG with positive momentum')
+            raise ValueError('Adaptive or hybrid expert modes require FedACG with positive momentum')
         self.expert_momentum = None
         self.expert_fedavg_keys = frozenset()
 
@@ -79,7 +86,9 @@ class ServerM(Server):
         self.global_delta = global_delta
         self.global_momentum = global_momentum
 
-        if self.expert_momentum_mode != 'fixed':
+        if self.consensus:
+            self.expert_momentum = ExpertConsensus(model, self.args.server, self.args.trainer.global_rounds)
+        elif self.expert_momentum_mode != 'fixed':
             self.expert_momentum = ExpertMomentum(
                 model, self.args.server,
                 total_rounds=self.args.trainer.global_rounds,
@@ -104,6 +113,21 @@ class ServerM(Server):
 
     def aggregate(self, local_weights, local_deltas, client_ids, model_dict, current_lr):
         C = len(client_ids)
+        if self.consensus:
+            weights = self.expert_momentum.client_weights(local_deltas, self.global_momentum)
+            for key, tensors in local_weights.items():
+                if key in weights:
+                    # Same weights for the returned model and the momentum innovation.
+                    # model_dict is the broadcast model, already including lookahead.
+                    delta = sum(w * d for w, d in zip(weights[key], local_deltas[key]))
+                    local_weights[key] = model_dict[key] + delta
+                else:
+                    local_weights[key] = sum(tensors) / C
+                    delta = sum(local_deltas[key]) / C
+                self.global_delta[key] = delta
+                self.global_momentum[key] = self._momentum_coefficient(key) * self.global_momentum[key] + delta
+            return local_weights
+
         for param_key in local_weights:
             local_weights[param_key] = sum(local_weights[param_key])/C
         if self.args.server.momentum>0:

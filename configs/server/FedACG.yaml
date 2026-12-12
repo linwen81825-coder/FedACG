@@ -11,3 +11,10 @@ expert_momentum_ema_decay: 0.8
 expert_momentum_ema_strength: 0.5
 # Windowed diagnostic summaries for adaptive modes; 0 disables logging.
 expert_momentum_log_interval: 50
+
+# 2x2 ablation: equal/consensus aggregation and fixed/consensus momentum.
+# Existing direct, ema and fedavg modes require equal aggregation.
+expert_aggregation: equal
+consensus_temperature: 1.0
+consensus_uniform_mix: 0.5  # minimum client weight = mix / client_count
+consensus_strength: 0.5     # maximum relative reduction of beta
