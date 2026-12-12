@@ -201,7 +201,10 @@ class TopKMoE(nn.Module):
         selected_mask = F.one_hot(
             topk_indices, num_classes=self.num_experts
         ).to(dtype=router_probs.dtype)
-        batch_token_counts = selected_mask.sum(dim=(0, 1, 2)).detach().to(dtype=torch.long)
+        # Count integer route assignments directly; do not accumulate in AMP dtype.
+        batch_token_counts = torch.bincount(
+            flat_indices.reshape(-1), minlength=self.num_experts
+        )
         if (self._expert_token_counts is None
                 or self._expert_token_counts.device != batch_token_counts.device):
             self._expert_token_counts = torch.zeros_like(batch_token_counts)
