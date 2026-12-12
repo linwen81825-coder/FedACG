@@ -85,7 +85,7 @@ class TopKMoE(nn.Module):
 
         self.num_experts = num_experts
         self.top_k = top_k
-        # Plain CPU counters (not buffers): never enter state_dict/checkpoints.
+        # Plain device-local counters (not buffers): never enter state_dict/checkpoints.
         self._expert_token_counts = None
         self._expert_cls_counts = None
         self.router = nn.Linear(embed_dim, num_experts)
