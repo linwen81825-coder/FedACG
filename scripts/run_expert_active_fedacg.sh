@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Run from the repository root: bash scripts/run_expert_active_fedacg.sh [GPU]
+# Run from the repository root: bash scripts/run_expert_active_fedacg.sh [GPU] [PARTICIPATION_RATE]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CUDA_VISIBLE_DEVICES="${1:-0}"
+participation_rate="${2:-0.1}"  # 100 clients x 10% = 10 selected clients per round
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
-name="FedACG_Switch_expertWiseActiveClients"
+name="FedACG_Switch_expertWiseActiveClients_p${participation_rate}"
 mkdir -p logs
 echo "GPU $CUDA_VISIBLE_DEVICES | $name | logs/$name.log"
 
@@ -16,7 +17,7 @@ python -u federated_train.py \
   dataset=cifar10 dataset.path=/home/lw/Project/dataset dataset.download=False \
   model=switch_transformer model.expert_classifier=True model.expert_attention_output=False \
   model.moe_output_scale=1.0 ablation.train=all exp_name="$name" \
-  trainer.num_clients=100 trainer.participation_rate=0.05 \
+  trainer.num_clients=100 trainer.participation_rate="$participation_rate" \
   split.mode=dirichlet split.alpha=0.1 split.unbalanced=False \
   trainer.global_rounds=1000 trainer.local_epochs=5 trainer.local_lr=0.01 \
   trainer.local_lr_decay=0.995 trainer.expert_lr_multiplier=1.0 \
