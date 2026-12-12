@@ -152,6 +152,36 @@ We provide the theoretical convergence rate of our algorithm and demonstrate rem
     ~~~
  
 
+## Active-expert FedACG (Switch Transformer)
+
+The default `server.expert_aggregation=equal` retains the original FedACG.
+Use `server.expert_aggregation=active server.expert_momentum_mode=fixed`
+to aggregate each expert over only the clients that dispatched tokens to it
+during at least one successful local optimizer step. Expert identities include
+the MoE layer name (including optional attention-output MoE) and expert index;
+all FFN/projection/classifier tensors of the same expert share its client cohort.
+Routing frequency itself does not weight clients.
+
+For an active expert, average the returned expert parameters and the
+lookahead-relative deltas over that cohort, then update its momentum as in
+FedACG. If the cohort is empty, restore its pre-lookahead parameters and
+retain its previous momentum unchanged. The shared parameters, including
+routers, follow the original FedACG over all selected clients. The fixed beta
+defaults to the shared beta (0.85); no adaptive beta is used.
+
+Run an otherwise identical paired experiment (GPU IDs are optional):
+
+```bash
+bash scripts/run_expert_active_fedacg.sh equal 0
+bash scripts/run_expert_active_fedacg.sh active 1
+```
+
+The script uses the same settings as the fixed-expert-beta experiment.
+The cohort summary is logged every 50 rounds (and the first/last round).
+If all selected clients activate every expert, both methods are equivalent.
+Start both experiments from scratch: the original checkpoint format saves
+model weights but does not restore server momentum.
+
 ## 📝 Citation 
 
 If you use this code in a publication, please cite our paper.

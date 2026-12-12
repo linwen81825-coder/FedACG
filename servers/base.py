@@ -17,7 +17,7 @@ from typing import Callable, Dict, Tuple, Union, List
 from servers.build import SERVER_REGISTRY
 from servers.expert_momentum import ExpertMomentum
 from servers.expert_consensus import ExpertConsensus
-from models.expert_parameters import switch_expert_parameter_keys
+from models.expert_parameters import switch_expert_parameter_keys, switch_expert_parameter_groups
 import logging
 
 logger = logging.getLogger(__name__)
@@ -43,8 +43,15 @@ class ServerM(Server):
         super().__init__(args)
         self.expert_momentum_mode = args.server.get('expert_momentum_mode', 'fixed')
         aggregation = args.server.get('expert_aggregation', 'equal')
-        if aggregation not in ('equal', 'consensus'):
-            raise ValueError('expert_aggregation must be equal or consensus')
+        if aggregation not in ('equal', 'consensus', 'active'):
+            raise ValueError('expert_aggregation must be equal, consensus or active')
+        self.active_expert_aggregation = aggregation == 'active'
+        self.expert_groups = {}
+        if self.active_expert_aggregation and (
+            self.expert_momentum_mode != 'fixed' or
+            not args.server.get('FedACG') or not args.server.momentum > 0
+        ):
+            raise ValueError('active expert aggregation requires fixed FedACG momentum > 0')
         if aggregation == 'consensus' and self.expert_momentum_mode not in ('fixed', 'consensus'):
             raise ValueError('consensus aggregation requires fixed or consensus momentum')
         self.consensus = aggregation == 'consensus' or self.expert_momentum_mode == 'consensus'
@@ -63,12 +70,16 @@ class ServerM(Server):
             self.fixed_expert_momentum = float(self.fixed_expert_momentum)
             if not math.isfinite(self.fixed_expert_momentum) or not 0 <= self.fixed_expert_momentum < 1:
                 raise ValueError('expert_fixed_momentum must be in [0, 1)')
-            if self.expert_momentum_mode != 'fixed' or aggregation != 'equal':
-                raise ValueError('expert_fixed_momentum requires fixed momentum and equal aggregation')
+            if self.expert_momentum_mode != 'fixed' or aggregation not in ('equal', 'active'):
+                raise ValueError('expert_fixed_momentum requires fixed momentum and equal or active aggregation')
             if not args.server.get('FedACG') or not args.server.momentum > 0:
                 raise ValueError('expert_fixed_momentum requires FedACG with positive shared momentum')
 
     def set_momentum(self, model):
+        if self.active_expert_aggregation:
+            self.expert_groups = switch_expert_parameter_groups(model)
+            logger.info('Active expert FedACG: experts=%d shared_beta=%.4f',
+                        len(self.expert_groups), self.args.server.momentum)
 
         if self.fixed_expert_momentum is not None:
             self.fixed_expert_keys = switch_expert_parameter_keys(model)
@@ -133,7 +144,54 @@ class ServerM(Server):
         return copy.deepcopy(model)
     
 
-    def aggregate(self, local_weights, local_deltas, client_ids, model_dict, current_lr):
+    def _aggregate_active_experts(self, local_weights, local_deltas, client_ids,
+                                  previous_model_dict, client_active_experts):
+        """Use an equal-weight cohort per expert, with its own momentum.
+
+        Each client mask is aligned with its local weights and deltas in
+        result-queue arrival order (not selected-client order). The broadcast
+        model already includes FedACG lookahead. When no client uses an expert,
+        restore its pre-lookahead parameters and keep its historical momentum.
+        """
+        C = len(client_ids)
+        if C == 0 or client_active_experts is None or len(client_active_experts) != C:
+            raise ValueError('active expert aggregation needs one dispatch mask per client')
+        if previous_model_dict is None:
+            raise ValueError('active expert aggregation needs the pre-lookahead model')
+        if any(set(mask) - self.expert_groups.keys() for mask in client_active_experts):
+            raise ValueError('unknown expert name in client dispatch mask')
+
+        contributors = {
+            name: [i for i, mask in enumerate(client_active_experts) if name in mask]
+            for name in self.expert_groups
+        }
+        by_key = {key: contributors[name] for name, keys in self.expert_groups.items()
+                  for key in keys}
+        for key, tensors in local_weights.items():
+            if key not in by_key:
+                # Keep non-expert FedACG exactly as in the original baseline.
+                local_weights[key] = sum(tensors) / C
+                delta = sum(local_deltas[key]) / C
+            else:
+                indices = by_key[key]
+                if not indices:
+                    local_weights[key] = previous_model_dict[key]
+                    self.global_delta[key] = torch.zeros_like(self.global_delta[key])
+                    # No observation: neither decay nor apply the old momentum.
+                    continue
+                local_weights[key] = sum(tensors[i] for i in indices) / len(indices)
+                delta = sum(local_deltas[key][i] for i in indices) / len(indices)
+            self.global_delta[key] = delta
+            self.global_momentum[key] = (
+                self._momentum_coefficient(key) * self.global_momentum[key] + delta
+            )
+        return local_weights
+
+    def aggregate(self, local_weights, local_deltas, client_ids, model_dict, current_lr,
+                  client_active_experts=None, previous_model_dict=None):
+        if self.active_expert_aggregation:
+            return self._aggregate_active_experts(local_weights, local_deltas, client_ids,
+                                                  previous_model_dict, client_active_experts)
         C = len(client_ids)
         if self.consensus:
             weights = self.expert_momentum.client_weights(local_deltas, self.global_momentum)

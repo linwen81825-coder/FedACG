@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 from clients.build import CLIENT_REGISTRY
 from models.expert_parameters import switch_expert_parameter_keys
+from clients.expert_activity import ExpertActivity
 from clients.expert_lr import expert_optimizer_params, ExpertLRDiagnostics, validate_expert_lr_options
 
 
@@ -168,6 +169,11 @@ class Client():
         if global_epoch % 50 == 0:
             print(self.weights)
 
+        activity = (ExpertActivity(self.model)
+                    if self.args.server.get('expert_aggregation', 'equal') == 'active'
+                    else None)
+        self.active_experts = frozenset()
+
         for local_epoch in range(self.args.trainer.local_epochs):
             end = time.time()
 
@@ -175,6 +181,8 @@ class Client():
                     
                 images, labels = images.to(self.device), labels.to(self.device)
                 self.model.zero_grad()
+                if activity is not None:
+                    activity.begin_batch()
 
                 with autocast(enabled=self.args.use_amp):
                     losses = self._algorithm(images, labels)
@@ -189,8 +197,13 @@ class Client():
                     if diagnostics is not None:
                         diagnostics.record_gradients(self.model)
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), 10)
+                    # A decrease in AMP scale signals a skipped optimizer step.
+                    # Only count routed experts when the local step succeeds.
+                    previous_scale = scaler.get_scale() if activity is not None else None
                     scaler.step(self.optimizer)
                     scaler.update()
+                    if activity is not None and scaler.get_scale() >= previous_scale:
+                        activity.finish_step()
 
                 except Exception as e:
                     print(e)
@@ -202,6 +215,9 @@ class Client():
             self.scheduler.step()
         
         logger.info(f"[C{self.client_index}] End. Time: {end-start:.2f}s, Loss: {loss_meter.avg:.3f}")
+
+        if activity is not None:
+            self.active_experts = activity.close()
 
         self.model.to('cpu')
         self.global_model.to('cpu')

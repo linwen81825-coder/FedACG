@@ -8,7 +8,7 @@ FedACG: True
 # fedavg: shared parameters use FedACG; experts use equal-weight FedAvg (no momentum, lookahead or prox).
 expert_momentum_mode: fixed
 # Independent constant expert beta; null inherits server.momentum.
-# Only available with fixed momentum and equal aggregation.
+# Only available with fixed momentum and equal/active aggregation.
 expert_fixed_momentum: null
 expert_momentum_ema_decay: 0.8
 expert_momentum_ema_strength: 0.5
@@ -16,6 +16,8 @@ expert_momentum_ema_strength: 0.5
 expert_momentum_log_interval: 50
 
 # 2x2 ablation: equal/consensus aggregation and fixed/consensus momentum.
+# active: equal-weight aggregation among clients that routed tokens to each expert.
+# Unused experts keep both the pre-lookahead parameters and historical momentum.
 # Existing direct, ema and fedavg modes require equal aggregation.
 expert_aggregation: equal
 consensus_temperature: 1.0

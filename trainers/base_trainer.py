@@ -142,7 +142,10 @@ class Trainer():
             client.setup(**setup_inputs)
             # Local Training
             local_model, local_loss_dict = client.local_train(global_epoch=task['global_epoch'])
-            result_queue.put((local_model, local_loss_dict))
+            if getattr(self.server, 'active_expert_aggregation', False):
+                result_queue.put((local_model, local_loss_dict, client.active_experts))
+            else:
+                result_queue.put((local_model, local_loss_dict))
             if not self.args.multiprocessing:
                 break
 
@@ -184,6 +187,8 @@ class Trainer():
             local_deltas = defaultdict(list)
 
             local_models = []
+            active_mode = getattr(self.server, 'active_expert_aggregation', False)
+            client_active_experts = []
 
             # FedACG lookahead momentum
             if self.args.server.get('FedACG'):
@@ -207,7 +212,10 @@ class Trainer():
                     task_queue.put(task_queue_input)
                     self.local_update(self.device, task_queue, result_queue)
 
-                    local_state_dict, local_loss_dict = result_queue.get()
+                    result = result_queue.get()
+                    local_state_dict, local_loss_dict = result[:2]
+                    if active_mode:
+                        client_active_experts.append(result[2])
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
@@ -222,7 +230,9 @@ class Trainer():
                 for _ in range(len(selected_client_ids)):
                     # Retrieve results from the queue
                     result = result_queue.get()
-                    local_state_dict, local_loss_dict = result
+                    local_state_dict, local_loss_dict = result[:2]
+                    if active_mode:
+                        client_active_experts.append(result[2])
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
@@ -237,8 +247,21 @@ class Trainer():
 
 
             # Server-side
+            aggregate_kwargs = {}
+            if active_mode:
+                aggregate_kwargs = dict(client_active_experts=client_active_experts,
+                                        previous_model_dict=prev_model_weight)
+                interval = self.args.server.get('expert_momentum_log_interval', 50)
+                if interval and (epoch == 0 or (epoch + 1) % interval == 0
+                                 or epoch + 1 == self.global_rounds):
+                    counts = [sum(name in mask for mask in client_active_experts)
+                              for name in self.server.expert_groups]
+                    logger.info('Active expert cohorts | min=%d mean=%.2f max=%d clients=%d idle=%d/%d',
+                                min(counts), np.mean(counts), max(counts),
+                                len(selected_client_ids), counts.count(0), len(counts))
             updated_global_state_dict = self.server.aggregate(local_weights, local_deltas,
-                                                              selected_client_ids, copy.deepcopy(global_state_dict), current_lr)
+                                                              selected_client_ids, copy.deepcopy(global_state_dict), current_lr,
+                                                              **aggregate_kwargs)
             if self.frozen_ablation_keys:
                 from models.expert_ablation import preserve_frozen_state
                 preserve_frozen_state(updated_global_state_dict, prev_model_weight,
