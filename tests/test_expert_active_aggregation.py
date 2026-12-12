@@ -103,7 +103,7 @@ class ExpertActiveAggregationTest(unittest.TestCase):
                     torch.testing.assert_close(result[key], self.model.state_dict()[key])
                     torch.testing.assert_close(
                         self.server.global_momentum[key],
-                        torch.zeros_like(self.server.global_momentum[key]),
+                        torch.full_like(self.server.global_momentum[key], expert_id + 1.0),
                     )
                 else:
                     torch.testing.assert_close(result[key], sent[key] + expected)
