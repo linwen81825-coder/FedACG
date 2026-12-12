@@ -3,7 +3,6 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 from omegaconf import OmegaConf
@@ -45,7 +44,6 @@ class ExpertActivityDiagnosticsTest(unittest.TestCase):
 
         for value in self.server.global_momentum.values():
             value.fill_(2.0)
-        before = ExpertActivityDiagnostics.snapshot_momentum
         with tempfile.TemporaryDirectory() as temp_dir:
             diagnostics = ExpertActivityDiagnostics(
                 self.model,
