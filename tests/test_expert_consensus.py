@@ -17,9 +17,10 @@ class ConsensusTest(unittest.TestCase):
         self.head = 'blocks.0.moe.experts.0.head.bias'
         self.router = 'blocks.0.moe.router.bias'
 
-    def server(self, agg='consensus', mode='consensus'):
+    def server(self, agg='consensus', mode='consensus', fixed_beta=None):
         config = OmegaConf.create(dict(FedACG=True, momentum=0.85, expert_aggregation=agg,
-                                       expert_momentum_mode=mode, expert_momentum_log_interval=50))
+                                       expert_momentum_mode=mode, expert_momentum_log_interval=50,
+                                       expert_fixed_momentum=fixed_beta))
         server = ServerM(SimpleNamespace(server=config, trainer=SimpleNamespace(global_rounds=1000)))
         server.set_momentum(self.model)
         return server
@@ -76,3 +77,42 @@ class ConsensusTest(unittest.TestCase):
             self.assertFalse(self.server('equal', mode).consensus)
         with self.assertRaises(ValueError):
             self.server('consensus', 'ema')
+
+    def test_independent_fixed_expert_momentum(self):
+        for beta in (0., .1, .2, .3, .4, .5, .6, .7, .8, .85, .9, .95):
+            with self.subTest(beta=beta):
+                server = self.server('equal', 'fixed', fixed_beta=beta)
+                self.assertIn(self.head, server.fixed_expert_keys)
+                self.assertNotIn(self.router, server.fixed_expert_keys)
+                self.assertFalse(server.expert_fedavg_keys)
+                for key in server.global_momentum:
+                    server.global_momentum[key].fill_(1)
+                original = self.model.state_dict()
+                sent = server.FedACG_lookahead(deepcopy(self.model)).state_dict()
+                ds = {k: [torch.full_like(x, v) for v in (-2, -1, 0, 1, 3)]
+                      for k, x in sent.items()}
+                ws = {k: [sent[k]+d for d in ds[k]] for k in ds}
+                result = server.aggregate(ws, ds, range(5), sent, .01)
+                for key in (self.head, self.router):
+                    expected_beta = beta if key == self.head else .85
+                    self.assertEqual(server._momentum_coefficient(key), expected_beta)
+                    torch.testing.assert_close(sent[key], original[key]+expected_beta)
+                    torch.testing.assert_close(result[key], sent[key]+.2)
+                    torch.testing.assert_close(server.global_momentum[key],
+                                               torch.full_like(sent[key], expected_beta+.2))
+                for key in server.fixed_expert_keys:
+                    self.assertEqual(server._momentum_coefficient(key), beta)
+        for invalid in (-.1, 1., float('nan'), float('inf')):
+            with self.assertRaises(ValueError):
+                self.server('equal', 'fixed', fixed_beta=invalid)
+        for agg, mode in (('consensus', 'fixed'), ('equal', 'direct'),
+                          ('equal', 'ema'), ('equal', 'fedavg'), ('equal', 'consensus')):
+            with self.assertRaises(ValueError):
+                self.server(agg, mode, fixed_beta=.5)
+
+    def test_fixed_baseline_equivalence(self):
+        original = self.server('equal', 'fixed')
+        override = self.server('equal', 'fixed', fixed_beta=.85)
+        for key in original.global_momentum:
+            self.assertEqual(original._momentum_coefficient(key),
+                             override._momentum_coefficient(key))

@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # coding: utf-8
 import copy
+import math
 import time
 
 import matplotlib.pyplot as plt
@@ -55,8 +56,27 @@ class ServerM(Server):
             raise ValueError('Adaptive or hybrid expert modes require FedACG with positive momentum')
         self.expert_momentum = None
         self.expert_fedavg_keys = frozenset()
+        # None inherits the shared beta, preserving all existing algorithms.
+        self.fixed_expert_momentum = args.server.get('expert_fixed_momentum', None)
+        self.fixed_expert_keys = frozenset()
+        if self.fixed_expert_momentum is not None:
+            self.fixed_expert_momentum = float(self.fixed_expert_momentum)
+            if not math.isfinite(self.fixed_expert_momentum) or not 0 <= self.fixed_expert_momentum < 1:
+                raise ValueError('expert_fixed_momentum must be in [0, 1)')
+            if self.expert_momentum_mode != 'fixed' or aggregation != 'equal':
+                raise ValueError('expert_fixed_momentum requires fixed momentum and equal aggregation')
+            if not args.server.get('FedACG') or not args.server.momentum > 0:
+                raise ValueError('expert_fixed_momentum requires FedACG with positive shared momentum')
 
     def set_momentum(self, model):
+
+        if self.fixed_expert_momentum is not None:
+            self.fixed_expert_keys = switch_expert_parameter_keys(model)
+            logger.info(
+                'Fixed expert momentum: beta=%.4f shared_beta=%.4f expert_tensors=%d',
+                self.fixed_expert_momentum, self.args.server.momentum,
+                len(self.fixed_expert_keys),
+            )
 
         if self.expert_momentum_mode == 'fedavg':
             self.expert_fedavg_keys = switch_expert_parameter_keys(model)
@@ -97,6 +117,8 @@ class ServerM(Server):
     def _momentum_coefficient(self, param_key):
         if param_key in self.expert_fedavg_keys:
             return 0.0
+        if param_key in self.fixed_expert_keys:
+            return self.fixed_expert_momentum
         if self.expert_momentum is None:
             return self.args.server.momentum
         return self.expert_momentum.coefficient(param_key)
