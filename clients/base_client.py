@@ -19,7 +19,11 @@ import logging
 logger = logging.getLogger(__name__)
 
 from clients.build import CLIENT_REGISTRY
-from models.expert_parameters import switch_expert_parameter_keys
+from models.expert_parameters import (
+    switch_expert_parameter_keys,
+    reset_switch_expert_activation_counts,
+    collect_switch_expert_activation_counts,
+)
 from clients.expert_lr import expert_optimizer_params, ExpertLRDiagnostics, validate_expert_lr_options
 
 
@@ -30,6 +34,9 @@ class Client():
         self.args = args
         self.client_index = client_index
         self.model = model
+        self.track_expert_activations = bool(
+            args.server.get('expert_active_client_aggregation', False)
+        )
         self.expert_fedavg_keys = (
             switch_expert_parameter_keys(model)
             if args.server.get('expert_momentum_mode', 'fixed') == 'fedavg'
@@ -152,6 +159,8 @@ class Client():
 
     def local_train(self, global_epoch, **kwargs):
         self.global_epoch = global_epoch
+        if self.track_expert_activations:
+            reset_switch_expert_activation_counts(self.model)
 
         self.model.to(self.device)
         self.global_model.to(self.device)
@@ -220,8 +229,12 @@ class Client():
 
 
         gc.collect()
-        
-        return self.model.state_dict(), loss_dict
+        expert_activation_counts = (
+            collect_switch_expert_activation_counts(self.model)
+            if self.track_expert_activations else {}
+        )
+
+        return self.model.state_dict(), loss_dict, expert_activation_counts
     
 
     def _algorithm(self, images, labels, ) -> Dict:

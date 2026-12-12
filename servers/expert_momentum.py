@@ -55,9 +55,16 @@ class ExpertMomentum:
         return self.coefficients.get(expert_name, self.base_momentum)
 
     @torch.no_grad()
-    def update(self, global_delta, global_momentum):
+    def update(self, global_delta, global_momentum, active_experts=None,
+               active_parameter_keys=None):
         self.round += 1
         for name, keys in self.parameters_by_expert.items():
+            if active_experts is not None and name not in active_experts:
+                continue
+            if active_parameter_keys is not None:
+                keys = tuple(key for key in keys if key in active_parameter_keys)
+                if not keys:
+                    continue
             delta = torch.cat([global_delta[key].reshape(-1) for key in keys])
             momentum = torch.cat([global_momentum[key].reshape(-1) for key in keys])
             if delta.dtype in (torch.float16, torch.bfloat16):

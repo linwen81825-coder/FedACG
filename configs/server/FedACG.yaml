@@ -15,6 +15,11 @@ expert_momentum_ema_strength: 0.5
 # Windowed diagnostic summaries for adaptive modes; 0 disables logging.
 expert_momentum_log_interval: 50
 
+# Aggregate each expert only from selected clients that routed tokens to it.
+# Shared parameters continue to use all selected clients.
+expert_active_client_aggregation: True
+expert_active_client_log_interval: 50
+
 # 2x2 ablation: equal/consensus aggregation and fixed/consensus momentum.
 # Existing direct, ema and fedavg modes require equal aggregation.
 expert_aggregation: equal

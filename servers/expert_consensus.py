@@ -72,16 +72,37 @@ class ExpertConsensus(ExpertMomentum):
         return weights, beta, agreement, H
 
     @torch.no_grad()
-    def client_weights(self, deltas, momentum):
+    def client_weights(self, deltas, momentum, active_indices_by_expert=None,
+                       active_parameter_keys=None):
         self.round += 1
         by_key = {}
-        for name, keys in self.parameters_by_expert.items():
+        client_count = len(next(iter(deltas.values())))
+        for name, expert_keys in self.parameters_by_expert.items():
+            keys = expert_keys
+            if active_parameter_keys is not None:
+                keys = tuple(key for key in keys if key in active_parameter_keys)
+            if not keys:
+                continue
+            if active_indices_by_expert is None:
+                indices = list(range(client_count))
+            else:
+                indices = list(active_indices_by_expert.get(name, ()))
+            if not indices:
+                continue
             history = torch.cat([momentum[key].reshape(-1) for key in keys]).float()
-            updates = torch.cat([torch.stack(deltas[key]).flatten(1) for key in keys], dim=1).float()
+            updates = torch.cat([
+                torch.stack([deltas[key][i] for i in indices]).flatten(1)
+                for key in keys
+            ], dim=1).float()
             weights, beta, q, h = self.decide(updates, history, self.coefficients[name])
             self.coefficients[name] = beta
             if self.adaptive:
-                by_key.update(dict.fromkeys(keys, weights.tolist()))
+                value = (
+                    {'indices': indices, 'weights': weights.tolist()}
+                    if active_indices_by_expert is not None
+                    else weights.tolist()
+                )
+                by_key.update(dict.fromkeys(keys, value))
             if self.log_interval:
                 self.stats.append((q, h, beta, weights.max().item()))
         if self.log_interval and (self.round % self.log_interval == 0 or self.round == self.total_rounds):
