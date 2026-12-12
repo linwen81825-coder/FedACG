@@ -146,9 +146,11 @@ class ExpertActivityDiagnostics:
                 if math.isfinite(cosine_value):
                     cosine = max(-1.0, min(1.0, cosine_value))
 
+            # Keep the epsilon-stabilized ratio defined even when Delta^t=0:
+            # this is precisely when a nonzero historical lookahead can dominate.
             ratio = None
-            if math.isfinite(momentum_norm) and math.isfinite(update_norm) and update_norm > self.EPS:
-                ratio = beta * momentum_norm / update_norm
+            if math.isfinite(momentum_norm) and math.isfinite(update_norm):
+                ratio = beta * momentum_norm / (update_norm + self.EPS)
 
             row = {
                 "round": int(round_index),
