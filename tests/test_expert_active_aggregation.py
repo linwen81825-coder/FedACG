@@ -98,6 +98,7 @@ class ExpertActiveAggregationTest(unittest.TestCase):
         for key in sent:
             if key in self.server.expert_by_parameter:
                 expert_name = self.server.expert_by_parameter[key]
+                expert_id = int(expert_name.rsplit('.', 1)[-1])
                 expected = expected_by_expert[expert_name]
                 if expected is None:
                     torch.testing.assert_close(result[key], self.model.state_dict()[key])
@@ -107,7 +108,6 @@ class ExpertActiveAggregationTest(unittest.TestCase):
                     )
                 else:
                     torch.testing.assert_close(result[key], sent[key] + expected)
-                    expert_id = int(expert_name.rsplit('.', 1)[-1])
                     expected_momentum = 0.85 * (expert_id + 1.0) + expected
                     torch.testing.assert_close(
                         self.server.global_momentum[key],
