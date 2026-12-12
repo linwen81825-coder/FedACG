@@ -36,6 +36,14 @@ class ExpertActiveAggregationTest(unittest.TestCase):
         self.server.set_momentum(self.model)
 
     def test_only_active_clients_update_each_expert(self):
+        # Give every expert its own nonzero history before constructing lookahead.
+        for key in self.server.global_momentum:
+            if key in self.server.expert_by_parameter:
+                expert_name = self.server.expert_by_parameter[key]
+                expert_id = int(expert_name.rsplit('.', 1)[-1])
+                self.server.global_momentum[key].fill_(expert_id + 1.0)
+            else:
+                self.server.global_momentum[key].fill_(2.0)
         sent = self.server.FedACG_lookahead(deepcopy(self.model)).state_dict()
         client_deltas = {}
         client_weights = {}
@@ -99,15 +107,17 @@ class ExpertActiveAggregationTest(unittest.TestCase):
                     )
                 else:
                     torch.testing.assert_close(result[key], sent[key] + expected)
+                    expert_id = int(expert_name.rsplit('.', 1)[-1])
+                    expected_momentum = 0.85 * (expert_id + 1.0) + expected
                     torch.testing.assert_close(
                         self.server.global_momentum[key],
-                        torch.full_like(self.server.global_momentum[key], expected),
+                        torch.full_like(self.server.global_momentum[key], expected_momentum),
                     )
             else:
                 torch.testing.assert_close(result[key], sent[key] + 2.0)
                 torch.testing.assert_close(
                     self.server.global_momentum[key],
-                    torch.full_like(self.server.global_momentum[key], 2.0),
+                    torch.full_like(self.server.global_momentum[key], 0.85 * 2.0 + 2.0),
                 )
 
     def test_switch_router_exposure_counters(self):
