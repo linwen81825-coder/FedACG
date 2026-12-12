@@ -85,18 +85,21 @@ class ExpertActivityDiagnosticsTest(unittest.TestCase):
         self.assertEqual(int(row0["active_clients"]), 2)
         self.assertAlmostEqual(float(row0["token_exposure_ratio"]), 12 / 17, places=6)
         self.assertAlmostEqual(float(row0["momentum_update_cosine"]), 1.0, places=5)
+        self.assertAlmostEqual(float(row0["momentum_projection_ratio"]), 1.7, places=5)
         self.assertAlmostEqual(float(row0["momentum_update_norm_ratio"]), 1.7, places=5)
 
         row1 = rows[expert1]
         self.assertEqual(int(row1["token_count"]), 5)
         self.assertEqual(int(row1["active_clients"]), 1)
         self.assertAlmostEqual(float(row1["momentum_update_cosine"]), -1.0, places=5)
+        self.assertAlmostEqual(float(row1["momentum_projection_ratio"]), -1.7, places=5)
 
         row2 = rows[expert2]
         self.assertEqual(int(row2["token_count"]), 0)
         self.assertEqual(int(row2["active_clients"]), 0)
         self.assertEqual(int(row2["consecutive_inactive_rounds"]), 1)
         self.assertEqual(row2["momentum_update_cosine"], "")
+        self.assertAlmostEqual(float(row2["momentum_projection_ratio"]), 0.0, places=8)
         self.assertGreater(float(row2["momentum_update_norm_ratio"]), 1e10)
 
     def test_expert_activity_counts_dispatched_tokens(self):
