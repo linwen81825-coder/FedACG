@@ -60,7 +60,7 @@ Both token exposure and active-client fraction are tested against cosine, signed
 ## Test
 
 ```bash
-python -m unittest tests.test_expert_activity_diagnostics
+python -m unittest discover -s tests -p 'test_expert_activity_diagnostics.py'
 ```
 
 The unit tests cover dispatched-token counting, per-expert exposure, pre-update momentum measurement, positive/negative projection, and an inactive expert.
