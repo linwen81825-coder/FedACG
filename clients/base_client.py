@@ -169,10 +169,12 @@ class Client():
         if global_epoch % 50 == 0:
             print(self.weights)
 
+        active_aggregation = self.args.server.get('expert_aggregation', 'equal') == 'active'
+        activity_diagnostics = int(self.args.server.get('expert_activity_log_interval', 0)) > 0
         activity = (ExpertActivity(self.model)
-                    if self.args.server.get('expert_aggregation', 'equal') == 'active'
-                    else None)
+                    if active_aggregation or activity_diagnostics else None)
         self.active_experts = frozenset()
+        self.expert_token_counts = {}
 
         for local_epoch in range(self.args.trainer.local_epochs):
             end = time.time()
@@ -218,6 +220,7 @@ class Client():
 
         if activity is not None:
             self.active_experts = activity.close()
+            self.expert_token_counts = dict(activity.token_counts)
 
         self.model.to('cpu')
         self.global_model.to('cpu')
