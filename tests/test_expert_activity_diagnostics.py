@@ -97,7 +97,7 @@ class ExpertActivityDiagnosticsTest(unittest.TestCase):
         self.assertEqual(int(row2["active_clients"]), 0)
         self.assertEqual(int(row2["consecutive_inactive_rounds"]), 1)
         self.assertEqual(row2["momentum_update_cosine"], "")
-        self.assertEqual(row2["momentum_update_norm_ratio"], "")
+        self.assertGreater(float(row2["momentum_update_norm_ratio"]), 1e10)
 
     def test_expert_activity_counts_dispatched_tokens(self):
         for module in self.model.modules():
