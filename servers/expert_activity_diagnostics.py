@@ -42,6 +42,7 @@ class ExpertActivityDiagnostics:
         "momentum_norm",
         "update_norm",
         "momentum_update_cosine",
+        "momentum_projection_ratio",
         "momentum_update_norm_ratio",
     )
 
@@ -152,6 +153,15 @@ class ExpertActivityDiagnostics:
             if math.isfinite(momentum_norm) and math.isfinite(update_norm):
                 ratio = beta * momentum_norm / (update_norm + self.EPS)
 
+            projection_ratio = None
+            if math.isfinite(update_norm):
+                projection_ratio = (
+                    beta * float(torch.dot(old_momentum, current_update).item())
+                    / (update_norm * update_norm + self.EPS)
+                )
+                if not math.isfinite(projection_ratio):
+                    projection_ratio = None
+
             row = {
                 "round": int(round_index),
                 "moe_layer": layer,
@@ -172,6 +182,7 @@ class ExpertActivityDiagnostics:
                 "momentum_norm": momentum_norm,
                 "update_norm": update_norm,
                 "momentum_update_cosine": cosine,
+                "momentum_projection_ratio": projection_ratio,
                 "momentum_update_norm_ratio": ratio,
             }
             rows.append(row)
@@ -205,6 +216,10 @@ class ExpertActivityDiagnostics:
                 self._format_optional(row["momentum_update_cosine"])
                 for row in layer_rows
             )
+            projection = ",".join(
+                self._format_optional(row["momentum_projection_ratio"])
+                for row in layer_rows
+            )
             ratio = ",".join(
                 self._format_optional(row["momentum_update_norm_ratio"])
                 for row in layer_rows
@@ -215,8 +230,9 @@ class ExpertActivityDiagnostics:
             logger.info(
                 "[ExpertActivity round=%d] layer=%s exposure=[%s] "
                 "active_clients=[%s] momentum_update_cosine=[%s] "
-                "beta_momentum_update_ratio=[%s] inactive_rounds=[%s]",
-                round_index, layer, exposure, active, cosine, ratio, inactive,
+                "momentum_projection_ratio=[%s] beta_momentum_update_ratio=[%s] "
+                "inactive_rounds=[%s]",
+                round_index, layer, exposure, active, cosine, projection, ratio, inactive,
             )
 
         logger.info(
