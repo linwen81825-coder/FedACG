@@ -83,6 +83,27 @@ class Trainer():
         if self.args.server.momentum > 0 or self.args.client.get('Dyn'):
             self.server.set_momentum(self.model)
 
+        # Optional diagnostics only: keep the original FedACG/equal-aggregation
+        # path intact and collect per-expert routing/momentum statistics.
+        self.expert_activity_diagnostics = None
+        activity_interval = int(self.args.server.get('expert_activity_log_interval', 0))
+        if activity_interval < 0:
+            raise ValueError('expert_activity_log_interval must be nonnegative (0 disables diagnostics)')
+        if activity_interval > 0:
+            if not self.args.server.get('FedACG') or self.args.server.momentum <= 0:
+                raise ValueError('expert activity diagnostics require FedACG with positive momentum')
+            if self.args.server.get('expert_aggregation', 'equal') != 'equal':
+                raise ValueError('expert activity diagnostics require expert_aggregation=equal')
+            if getattr(self.server, 'expert_momentum_mode', 'fixed') != 'fixed':
+                raise ValueError('expert activity diagnostics require fixed expert momentum')
+            from servers.expert_activity_diagnostics import ExpertActivityDiagnostics
+            self.expert_activity_diagnostics = ExpertActivityDiagnostics(
+                model=self.model,
+                output_path=self.exp_path / 'expert_activity_diagnostics.csv',
+                interval=activity_interval,
+                total_rounds=self.global_rounds,
+            )
+
         self.datasets = datasets
         self.local_dataset_split_ids = get_dataset(self.args, self.datasets['train'], mode=self.args.split.mode)
 
@@ -142,8 +163,15 @@ class Trainer():
             client.setup(**setup_inputs)
             # Local Training
             local_model, local_loss_dict = client.local_train(global_epoch=task['global_epoch'])
-            if getattr(self.server, 'active_expert_aggregation', False):
-                result_queue.put((local_model, local_loss_dict, client.active_experts))
+            active_mode = getattr(self.server, 'active_expert_aggregation', False)
+            diagnostics_mode = self.expert_activity_diagnostics is not None
+            if active_mode or diagnostics_mode:
+                result_queue.put((
+                    local_model,
+                    local_loss_dict,
+                    client.active_experts if active_mode else None,
+                    client.expert_token_counts if diagnostics_mode else None,
+                ))
             else:
                 result_queue.put((local_model, local_loss_dict))
             if not self.args.multiprocessing:
@@ -188,7 +216,9 @@ class Trainer():
 
             local_models = []
             active_mode = getattr(self.server, 'active_expert_aggregation', False)
+            diagnostics_mode = self.expert_activity_diagnostics is not None
             client_active_experts = []
+            client_expert_token_counts = []
 
             # FedACG lookahead momentum
             if self.args.server.get('FedACG'):
@@ -216,6 +246,8 @@ class Trainer():
                     local_state_dict, local_loss_dict = result[:2]
                     if active_mode:
                         client_active_experts.append(result[2])
+                    if diagnostics_mode:
+                        client_expert_token_counts.append(result[3] or {})
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
@@ -233,6 +265,8 @@ class Trainer():
                     local_state_dict, local_loss_dict = result[:2]
                     if active_mode:
                         client_active_experts.append(result[2])
+                    if diagnostics_mode:
+                        client_expert_token_counts.append(result[3] or {})
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
@@ -259,9 +293,21 @@ class Trainer():
                     logger.info('Active expert cohorts | min=%d mean=%.2f max=%d clients=%d idle=%d/%d',
                                 min(counts), np.mean(counts), max(counts),
                                 len(selected_client_ids), counts.count(0), len(counts))
+            momentum_before = (
+                self.expert_activity_diagnostics.snapshot_momentum(self.server)
+                if diagnostics_mode else None
+            )
             updated_global_state_dict = self.server.aggregate(local_weights, local_deltas,
                                                               selected_client_ids, copy.deepcopy(global_state_dict), current_lr,
                                                               **aggregate_kwargs)
+            if diagnostics_mode:
+                self.expert_activity_diagnostics.record_round(
+                    round_index=epoch + 1,
+                    client_token_counts=client_expert_token_counts,
+                    participating_clients=len(selected_client_ids),
+                    momentum_before=momentum_before,
+                    server=self.server,
+                )
             if self.frozen_ablation_keys:
                 from models.expert_ablation import preserve_frozen_state
                 preserve_frozen_state(updated_global_state_dict, prev_model_weight,
@@ -288,6 +334,9 @@ class Trainer():
         if self.args.multiprocessing:
             # Terminate Processes
             terminate_processes(task_queues, processes)
+
+        if self.expert_activity_diagnostics is not None:
+            self.expert_activity_diagnostics.close()
 
         return
 
