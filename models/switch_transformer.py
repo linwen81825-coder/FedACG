@@ -86,8 +86,8 @@ class TopKMoE(nn.Module):
         self.num_experts = num_experts
         self.top_k = top_k
         # Plain CPU counters (not buffers): never enter state_dict/checkpoints.
-        self._expert_token_counts = torch.zeros(num_experts, dtype=torch.long)
-        self._expert_cls_counts = torch.zeros(num_experts, dtype=torch.long)
+        self._expert_token_counts = None
+        self._expert_cls_counts = None
         self.router = nn.Linear(embed_dim, num_experts)
 
         if projection_only:
@@ -112,11 +112,22 @@ class TopKMoE(nn.Module):
                 ])
 
     def reset_activation_counts(self):
-        self._expert_token_counts.zero_()
-        self._expert_cls_counts.zero_()
+        # Counters are allocated on the active device at the first forward pass.
+        self._expert_token_counts = None
+        self._expert_cls_counts = None
 
     def get_activation_counts(self):
-        return self._expert_token_counts.tolist(), self._expert_cls_counts.tolist()
+        token_counts = (
+            self._expert_token_counts.detach().cpu().tolist()
+            if self._expert_token_counts is not None
+            else [0] * self.num_experts
+        )
+        cls_counts = (
+            self._expert_cls_counts.detach().cpu().tolist()
+            if self._expert_cls_counts is not None
+            else [0] * self.num_experts
+        )
+        return token_counts, cls_counts
 
     def forward(self, tokens, logit_detach=False, l2_norm=False):
         batch_size, num_tokens, embed_dim = tokens.shape
@@ -165,6 +176,11 @@ class TopKMoE(nn.Module):
                 cls_mask = token_indices.remainder(num_tokens) == 0
                 cls_ids = token_indices[cls_mask] // num_tokens
                 if cls_ids.numel() > 0:
+                    if (self._expert_cls_counts is None
+                            or self._expert_cls_counts.device != cls_ids.device):
+                        self._expert_cls_counts = torch.zeros(
+                            self.num_experts, device=cls_ids.device, dtype=torch.long
+                        )
                     self._expert_cls_counts[expert_id] += int(cls_ids.numel())
                     cls_features = expert_outputs[cls_mask]
                     cls_gates = expert_gates[cls_mask]
@@ -185,9 +201,11 @@ class TopKMoE(nn.Module):
         selected_mask = F.one_hot(
             topk_indices, num_classes=self.num_experts
         ).to(dtype=router_probs.dtype)
-        self._expert_token_counts += selected_mask.sum(dim=(0, 1, 2)).detach().to(
-            device="cpu", dtype=torch.long
-        )
+        batch_token_counts = selected_mask.sum(dim=(0, 1, 2)).detach().to(dtype=torch.long)
+        if (self._expert_token_counts is None
+                or self._expert_token_counts.device != batch_token_counts.device):
+            self._expert_token_counts = torch.zeros_like(batch_token_counts)
+        self._expert_token_counts += batch_token_counts
 
         expert_load = (
             selected_mask.sum(dim=2) / float(self.top_k)
