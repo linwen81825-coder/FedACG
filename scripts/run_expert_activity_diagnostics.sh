@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the original fixed-beta FedACG baseline with expert activity diagnostics.
+# Run the original fixed-beta FedACG baseline with comprehensive observational diagnostics.
 # From the repository root: bash scripts/run_expert_activity_diagnostics.sh [GPU]
 set -euo pipefail
 
@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 export CUDA_VISIBLE_DEVICES="${1:-0}"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
-name="FedACG_Switch_aux001_expertClassifier_ExpertActivityDiagnostics_beta085"
+name="FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085"
 mkdir -p logs
 echo "GPU $CUDA_VISIBLE_DEVICES | $name | logs/$name.log"
 
