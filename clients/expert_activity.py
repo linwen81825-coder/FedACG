@@ -40,9 +40,10 @@ class ExpertActivity:
         self._reset_batch()
         self._reset_totals()
 
+        # Register every expert, including frozen experts: routing exposure is
+        # a forward-pass property, not a gradient-presence property.
         for name, expert in self.expert_modules.items():
-            if any(parameter.requires_grad for parameter in expert.parameters()):
-                self.handles.append(expert.register_forward_hook(self._expert_hook(name)))
+            self.handles.append(expert.register_forward_hook(self._expert_hook(name)))
 
         if self.diagnostics:
             for layer_name, module in self.layer_modules.items():
