@@ -205,12 +205,12 @@ class ExpertActivity:
         if self.collect_diagnostics:
             for expert_name, expert in self.experts.items():
                 values = self.batch_grad.get(expert_name)
-            if values is None:
-                device = next(expert.parameters()).device
-                values = {
-                    key: torch.zeros((), device=device)
-                    for key in ("grad_norm", "ffn_grad_norm", "head_grad_norm")
-                }
+                if values is None:
+                    device = next(expert.parameters()).device
+                    values = {
+                        key: torch.zeros((), device=device)
+                        for key in ("grad_norm", "ffn_grad_norm", "head_grad_norm")
+                    }
                 if expert_name not in self.total_grad:
                     self.total_grad[expert_name] = {
                         key: value.detach().clone() for key, value in values.items()
