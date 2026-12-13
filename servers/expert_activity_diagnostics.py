@@ -177,15 +177,23 @@ class ExpertActivityDiagnostics:
         cosine = cls._cosine(momentum, update)
         projection = (
             beta * float(torch.dot(momentum, update).item())
-            / (update_norm * update_norm + cls.EPS)
+            / (update_norm * update_norm)
+            if update_norm > cls.EPS else None
         )
-        ratio = beta * momentum_norm / (update_norm + cls.EPS)
+        ratio = (
+            beta * momentum_norm / update_norm
+            if update_norm > cls.EPS else None
+        )
         return {
             "momentum_norm": momentum_norm,
             "update_norm": update_norm,
             "momentum_update_cosine": cosine,
-            "momentum_projection_ratio": projection if math.isfinite(projection) else None,
-            "momentum_update_norm_ratio": ratio if math.isfinite(ratio) else None,
+            "momentum_projection_ratio": (
+                projection if projection is not None and math.isfinite(projection) else None
+            ),
+            "momentum_update_norm_ratio": (
+                ratio if ratio is not None and math.isfinite(ratio) else None
+            ),
         }
 
     @classmethod
