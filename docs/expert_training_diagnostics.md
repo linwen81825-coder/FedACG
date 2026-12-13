@@ -36,9 +36,17 @@ From the repository root:
 bash scripts/run_expert_activity_diagnostics.sh 0 5
 ```
 
-The first argument selects the visible GPU; the second sets the number of rounds. Use 5 rounds for the initial history-direction probe. Omitting the second argument preserves the original 1000-round run. The script writes the normal training log under `logs/`. Diagnostic outputs are saved under:
+The first argument selects the visible GPU; the second sets the number of rounds. Use 5 rounds for the initial history-direction probe. To run the full baseline, omit the second argument or pass `1000`:
 
-`checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085_5round_probe/diagnostics/` for the five-round probe; the default 1000-round run omits the `_5round_probe` suffix.
+```bash
+bash scripts/run_expert_activity_diagnostics.sh 0
+```
+
+The script writes the normal training log under `logs/`. Diagnostic outputs for the five-round probe are saved under:
+
+`checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085_5round_probe/diagnostics/`
+
+The default 1000-round run omits the `_5round_probe` suffix.
 
 The diagnostic interval controls console summaries only. CSV files are written every global round.
 
@@ -50,6 +58,8 @@ With the configured four MoE blocks, four experts per block, five participating 
 - `client_layer.csv`: 20,000 rows;
 - `client_round.csv`: 5,000 rows;
 - `client_data_profile.csv`: 100 rows.
+
+For the five-round probe, expected row counts are 5 in `round_summary.csv`, 80 in `expert_round.csv`, 400 in `client_expert.csv`, 100 in `client_layer.csv`, and 25 in `client_round.csv`; `client_data_profile.csv` still has 100 rows.
 
 ## Output files
 
@@ -89,7 +99,7 @@ One row per participating client and global round. Contains local training loss,
 
 ## Analyze
 
-After training:
+After the five-round probe, run:
 
 ```bash
 python scripts/analyze_expert_training_diagnostics.py \
