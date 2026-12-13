@@ -352,6 +352,8 @@ class Trainer():
                     server=self.server,
                     current_lr=current_lr,
                     round_seconds=time.time() - round_started,
+                    previous_model_state=prev_model_weight,
+                    updated_model_state=updated_global_state_dict,
                     test_accuracy=(
                         evaluation_results.get('acc')
                         if evaluation_results is not None else None
