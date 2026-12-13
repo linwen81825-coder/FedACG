@@ -46,7 +46,7 @@ The diagnostic interval controls console summaries only. CSV files are written e
 
 ### `run_config.json`
 
-Resolved Hydra configuration, Git commit, total/client/expert/router parameter counts, configured participation rate, and effective clients per round.
+Resolved Hydra configuration, Git commit, total/expert/router/shared parameter counts, configured participation rate, and effective clients per round.
 
 ### `client_data_profile.csv`
 
