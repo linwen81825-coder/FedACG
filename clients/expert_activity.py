@@ -14,7 +14,8 @@ from models.switch_transformer import TopKMoE
 class ExpertActivity:
     """Collect routing and gradient statistics for one client's local training."""
 
-    def __init__(self, model):
+    def __init__(self, model, collect_diagnostics=True):
+        self.collect_diagnostics = bool(collect_diagnostics)
         self.layers = {}
         self.experts = dict(named_switch_experts(model))
         self.trainable_experts = {
@@ -57,6 +58,18 @@ class ExpertActivity:
             device = indices.device
 
             token_counts = torch.bincount(indices, minlength=num_experts).float()
+            if not self.collect_diagnostics:
+                for expert_id in range(num_experts):
+                    expert_name = f"{layer_name}.experts.{expert_id}"
+                    values = {"token_count": token_counts[expert_id]}
+                    if expert_name not in self.batch_expert:
+                        self.batch_expert[expert_name] = {
+                            key: value.clone() for key, value in values.items()
+                        }
+                    else:
+                        self.batch_expert[expert_name]["token_count"] += values["token_count"]
+                return
+
             gate_mass = self._zero_vector(router_probs, num_experts)
             gate_mass.scatter_add_(0, indices, gates)
 
@@ -146,6 +159,8 @@ class ExpertActivity:
 
     def record_gradients(self):
         """Record pre-clipping gradient norms for this optimizer step."""
+        if not self.collect_diagnostics:
+            return
         for expert_name, expert in self.experts.items():
             parameters = list(expert.named_parameters())
             device = next(expert.parameters()).device
@@ -187,30 +202,31 @@ class ExpertActivity:
         self._accumulate_nested(self.total_expert, self.batch_expert)
         self._accumulate_nested(self.total_layer, self.batch_layer)
 
-        for expert_name, expert in self.experts.items():
-            values = self.batch_grad.get(expert_name)
+        if self.collect_diagnostics:
+            for expert_name, expert in self.experts.items():
+                values = self.batch_grad.get(expert_name)
             if values is None:
                 device = next(expert.parameters()).device
                 values = {
                     key: torch.zeros((), device=device)
                     for key in ("grad_norm", "ffn_grad_norm", "head_grad_norm")
                 }
-            if expert_name not in self.total_grad:
-                self.total_grad[expert_name] = {
-                    key: value.detach().clone() for key, value in values.items()
-                }
-            else:
-                for key, value in values.items():
-                    self.total_grad[expert_name][key] += value.detach()
+                if expert_name not in self.total_grad:
+                    self.total_grad[expert_name] = {
+                        key: value.detach().clone() for key, value in values.items()
+                    }
+                else:
+                    for key, value in values.items():
+                        self.total_grad[expert_name][key] += value.detach()
 
-        for layer_name, module in self.layers.items():
-            value = self.batch_router_grad.get(layer_name)
-            if value is None:
-                value = torch.zeros((), device=module.router.weight.device)
-            if layer_name not in self.total_router_grad:
-                self.total_router_grad[layer_name] = value.detach().clone()
-            else:
-                self.total_router_grad[layer_name] += value.detach()
+            for layer_name, module in self.layers.items():
+                value = self.batch_router_grad.get(layer_name)
+                if value is None:
+                    value = torch.zeros((), device=module.router.weight.device)
+                if layer_name not in self.total_router_grad:
+                    self.total_router_grad[layer_name] = value.detach().clone()
+                else:
+                    self.total_router_grad[layer_name] += value.detach()
 
         self.successful_steps += 1
 
