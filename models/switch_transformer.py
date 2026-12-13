@@ -41,7 +41,7 @@ class PatchEmbedding(nn.Module):
 
 
 class ExpertWithClassifier(nn.Module):
-    """One FFN expert and its own classifier for selected CLS tokens."""
+    """One FFN expert and its own classifier for routed tokens."""
 
     def __init__(self, ffn, embed_dim, num_classes):
         super().__init__()
@@ -71,8 +71,15 @@ class TopKMoE(nn.Module):
         dropout=0.0,
         projection_only=False,
         num_classes=None,
+        expert_classifier_pooling="cls",
     ):
         super().__init__()
+
+        if expert_classifier_pooling not in ("cls", "all_tokens"):
+            raise ValueError("expert_classifier_pooling must be cls or all_tokens")
+        if expert_classifier_pooling != "cls" and num_classes is None:
+            raise ValueError("all_tokens pooling requires expert classification heads")
+        self.expert_classifier_pooling = expert_classifier_pooling
 
         if projection_only and num_classes is not None:
             raise ValueError("Projection experts cannot have classification heads")
@@ -134,7 +141,7 @@ class TopKMoE(nn.Module):
         combined = torch.zeros_like(
             flat_tokens, dtype=torch.promote_types(flat_tokens.dtype, flat_gates.dtype)
         )
-        # Only the final FFN MoE has classifiers. Predict from selected CLS
+        # Only the final FFN MoE has classifiers. Predict from routed
         # expert outputs before the residual can bypass the classification path.
         logits = (tokens.new_zeros((batch_size, self.num_classes))
                   if self.num_classes is not None else None)
@@ -156,18 +163,32 @@ class TopKMoE(nn.Module):
                 0, token_indices, weighted_outputs.to(combined.dtype)
             )
             if logits is not None:
-                cls_mask = token_indices.remainder(num_tokens) == 0
-                cls_ids = token_indices[cls_mask] // num_tokens
-                if cls_ids.numel() > 0:
-                    cls_features = expert_outputs[cls_mask]
-                    cls_gates = expert_gates[cls_mask]
+                if self.expert_classifier_pooling == "all_tokens":
+                    # Every dispatched token contributes to its image's logits.
+                    # Top-K routing and normalized gates remain unchanged.
+                    image_ids = token_indices // num_tokens
+                    features = expert_outputs
+                    gates = expert_gates
                     if logit_detach:
-                        cls_features = cls_features.detach()
-                        cls_gates = cls_gates.detach()
-                    scores = expert.classify(cls_features, l2_norm)
+                        features = features.detach()
+                        gates = gates.detach()
+                    scores = expert.classify(features, l2_norm)
                     logits = logits.index_add(
-                        0, cls_ids, (scores * cls_gates).to(logits.dtype)
+                        0, image_ids, (scores * gates / num_tokens).to(logits.dtype)
                     )
+                else:
+                    cls_mask = token_indices.remainder(num_tokens) == 0
+                    cls_ids = token_indices[cls_mask] // num_tokens
+                    if cls_ids.numel() > 0:
+                        cls_features = expert_outputs[cls_mask]
+                        cls_gates = expert_gates[cls_mask]
+                        if logit_detach:
+                            cls_features = cls_features.detach()
+                            cls_gates = cls_gates.detach()
+                        scores = expert.classify(cls_features, l2_norm)
+                        logits = logits.index_add(
+                            0, cls_ids, (scores * cls_gates).to(logits.dtype)
+                        )
 
         combined = combined.reshape(
             batch_size, num_tokens, embed_dim
@@ -244,6 +265,7 @@ class SwitchTransformerBlock(nn.Module):
         moe_output_scale=1.0,
         expert_attention_output=False,
         expert_num_classes=None,
+        expert_classifier_pooling="cls",
     ):
         super().__init__()
         self.expert_attention_output = expert_attention_output
@@ -275,6 +297,7 @@ class SwitchTransformerBlock(nn.Module):
             top_k=top_k,
             dropout=dropout,
             num_classes=expert_num_classes,
+            expert_classifier_pooling=expert_classifier_pooling,
         )
         self.moe_dropout = nn.Dropout(dropout)
 
@@ -329,6 +352,7 @@ class SwitchTransformer(nn.Module):
         moe_output_scale=1.0,
         expert_classifier=False,
         expert_attention_output=False,
+        expert_classifier_pooling="cls",
         **kwargs,
     ):
         super().__init__()
@@ -344,6 +368,11 @@ class SwitchTransformer(nn.Module):
         self.l2_norm = l2_norm
         self.logit_detach = False
         self.expert_classifier = expert_classifier
+        if expert_classifier_pooling not in ("cls", "all_tokens"):
+            raise ValueError("expert_classifier_pooling must be cls or all_tokens")
+        if expert_classifier_pooling != "cls" and not expert_classifier:
+            raise ValueError("all_tokens pooling requires expert_classifier=True")
+        self.expert_classifier_pooling = expert_classifier_pooling
         self.num_classes = num_classes
 
         self.patch_embed = PatchEmbedding(
@@ -377,6 +406,9 @@ class SwitchTransformer(nn.Module):
                 expert_attention_output=expert_attention_output,
                 expert_num_classes=(num_classes if expert_classifier and
                                     i == depth - 1 else None),
+                expert_classifier_pooling=(expert_classifier_pooling
+                                           if expert_classifier and i == depth - 1
+                                           else "cls"),
             )
             for i in range(depth)
         ])
