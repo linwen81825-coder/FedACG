@@ -305,6 +305,10 @@ class ExpertActivityDiagnostics:
             set(int(value) for value in subset_classes)
             if subset_classes is not None else None
         )
+        profile_class_ids = (
+            [class_id for class_id in class_ids if class_id in allowed_classes]
+            if allowed_classes is not None else class_ids
+        )
         profile_fields = [
             "client_id", "sample_count", "num_classes_present",
             "label_entropy", "normalized_label_entropy", "max_class_fraction",
@@ -322,7 +326,8 @@ class ExpertActivityDiagnostics:
             ] if sample_count else []
             entropy = -sum(p * math.log(p) for p in probabilities if p > 0)
             normalized_entropy = (
-                entropy / math.log(len(class_ids)) if len(class_ids) > 1 else 0.0
+                entropy / math.log(len(profile_class_ids))
+                if len(profile_class_ids) > 1 else 0.0
             )
             row = {
                 "client_id": int(client_id),
