@@ -180,6 +180,9 @@ class Client():
             except Exception:
                 if active_aggregation:
                     raise
+                for module in self.model.modules():
+                    if hasattr(module, "_diagnostic_callback"):
+                        module._diagnostic_callback = None
                 logger.exception(
                     "[C%d] Disabling failed observational expert diagnostics",
                     self.client_index,
