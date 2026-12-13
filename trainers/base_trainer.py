@@ -331,6 +331,8 @@ class Trainer():
                     )
                     try:
                         self.expert_activity_diagnostics.close()
+                    except Exception:
+                        logger.exception('Failed to close diagnostics during recovery')
                     finally:
                         self.expert_activity_diagnostics = None
                     diagnostics_mode = False
@@ -384,6 +386,8 @@ class Trainer():
                     )
                     try:
                         self.expert_activity_diagnostics.close()
+                    except Exception:
+                        logger.exception('Failed to close diagnostics during recovery')
                     finally:
                         self.expert_activity_diagnostics = None
 
