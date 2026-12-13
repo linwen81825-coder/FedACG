@@ -55,7 +55,7 @@ With the configured four MoE blocks, four experts per block, five participating 
 
 ### `run_config.json`
 
-Resolved Hydra configuration, Git commit, total/expert/router/shared parameter counts, configured participation rate, and effective clients per round.
+Resolved Hydra configuration, Git commit and branch, Python/PyTorch/CUDA versions, visible GPU names, total/expert/router/shared parameter counts, configured participation rate, and effective clients per round.
 
 ### `client_data_profile.csv`
 
