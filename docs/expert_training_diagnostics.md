@@ -68,7 +68,11 @@ The classifier-head gradient is recorded separately because the expert classifie
 
 ### `client_layer.csv`
 
-One row per participating client, MoE layer, and round. Contains router entropy, load CV, router-importance CV, router gradient norm, router update norm, and router-update alignment with historical momentum and the mean client router update.
+One row per participating client, MoE layer, and round. Contains successful optimizer-step count, router entropy, load CV, router-importance CV, router gradient norm, router update norm, and router-update alignment with historical momentum and the mean client router update.
+
+### `client_round.csv`
+
+One row per participating client and global round. Contains local training loss, learning rate, client sample count, and the client's label-heterogeneity profile. This makes client-level loss dynamics directly joinable with the expert-level update records.
 
 ## Analyze
 
@@ -84,6 +88,7 @@ The analysis creates:
 - `expert_summary.csv`: per-expert averages and conflict statistics;
 - `layer_summary.csv`: per-layer router behavior;
 - `client_heterogeneity.csv`: descriptive associations between client label heterogeneity and client-expert behavior;
+- `client_summary.csv`: per-client local-loss statistics and label-profile summaries;
 - `diagnostic_report.md`: concise experiment summary.
 
 Correlations are descriptive, not causal. Pooled correlations can be confounded by training time and layer identity. Inspect per-expert and per-client traces and repeat promising findings across seeds before using them to motivate a new aggregation rule.
