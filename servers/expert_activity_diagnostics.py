@@ -44,7 +44,8 @@ class ExpertActivityDiagnostics:
         "gate_mass", "mean_selected_gate", "mean_router_probability",
         "active_clients", "participating_clients", "active_client_fraction",
         "mean_grad_norm", "mean_ffn_grad_norm", "mean_head_grad_norm",
-        "aggregated_innovation_norm", "momentum_norm", "momentum_beta",
+        "aggregated_innovation_norm", "server_step_norm",
+        "server_step_momentum_cosine", "momentum_norm", "momentum_beta",
         "momentum_update_cosine", "momentum_projection_ratio",
         "momentum_update_norm_ratio",
         "mean_client_update_norm", "std_client_update_norm",
@@ -68,7 +69,9 @@ class ExpertActivityDiagnostics:
         "round", "participating_clients", "learning_rate",
         "mean_local_loss", "std_local_loss", "min_local_loss", "max_local_loss",
         "test_accuracy", "expert_innovation_norm", "shared_innovation_norm",
-        "expert_to_shared_innovation_ratio", "mean_expert_momentum_cosine",
+        "expert_to_shared_innovation_ratio",
+        "expert_server_step_norm", "shared_server_step_norm",
+        "expert_to_shared_server_step_ratio", "mean_expert_momentum_cosine",
         "mean_expert_pairwise_conflict_rate", "round_seconds",
     )
 
@@ -128,6 +131,18 @@ class ExpertActivityDiagnostics:
         squared_norm = None
         for key in keys:
             term = state_dict[key].detach().float().pow(2).sum()
+            squared_norm = term if squared_norm is None else squared_norm + term
+        return math.sqrt(float(squared_norm.item())) if squared_norm is not None else 0.0
+
+    @staticmethod
+    def _state_difference_norm(current_state, previous_state, keys):
+        squared_norm = None
+        for key in keys:
+            difference = (
+                current_state[key].detach().float()
+                - previous_state[key].detach().float()
+            )
+            term = difference.pow(2).sum()
             squared_norm = term if squared_norm is None else squared_norm + term
         return math.sqrt(float(squared_norm.item())) if squared_norm is not None else 0.0
 
@@ -325,6 +340,7 @@ class ExpertActivityDiagnostics:
     def record_round(self, round_index, client_ids, client_expert_stats,
                      client_layer_stats, local_deltas, local_loss_dicts,
                      momentum_before, server, current_lr, round_seconds,
+                     previous_model_state, updated_model_state,
                      test_accuracy=None):
         """Record one completed round; all client arrays use result-arrival order."""
         count = len(client_ids)
@@ -366,6 +382,14 @@ class ExpertActivityDiagnostics:
             global_update = self._flatten_state(server.global_delta, keys)
             beta = float(server._momentum_coefficient(sorted(keys)[0]))
             momentum_metrics = self._momentum_metrics(momentum, global_update, beta)
+            server_step_vector = (
+                self._flatten_state(updated_model_state, keys)
+                - self._flatten_state(previous_model_state, keys)
+            )
+            server_step_norm = self._norm(server_step_vector)
+            server_step_momentum_cosine = self._cosine(
+                server_step_vector, momentum
+            )
 
             client_update_norms = [self._norm(vector) for vector in vectors]
             client_gradient_norms = []
@@ -503,6 +527,11 @@ class ExpertActivityDiagnostics:
                     if client_head_gradient_norms else 0.0
                 ),
                 "aggregated_innovation_norm": momentum_metrics["update_norm"],
+                "server_step_norm": server_step_norm,
+                "server_step_momentum_cosine": (
+                    "" if server_step_momentum_cosine is None
+                    else server_step_momentum_cosine
+                ),
                 "momentum_norm": momentum_metrics["momentum_norm"],
                 "momentum_beta": beta,
                 "momentum_update_cosine": (
@@ -584,6 +613,12 @@ class ExpertActivityDiagnostics:
         shared_keys = set(server.global_delta) - all_expert_keys
         expert_delta_norm = self._state_norm(server.global_delta, all_expert_keys)
         shared_delta_norm = self._state_norm(server.global_delta, shared_keys)
+        expert_server_step_norm = self._state_difference_norm(
+            updated_model_state, previous_model_state, all_expert_keys
+        )
+        shared_server_step_norm = self._state_difference_norm(
+            updated_model_state, previous_model_state, shared_keys
+        )
 
         primary_loss_values = (
             next(iter(local_loss_dicts.values()))
@@ -642,6 +677,11 @@ class ExpertActivityDiagnostics:
             "shared_innovation_norm": shared_delta_norm,
             "expert_to_shared_innovation_ratio": (
                 expert_delta_norm / (shared_delta_norm + self.EPS)
+            ),
+            "expert_server_step_norm": expert_server_step_norm,
+            "shared_server_step_norm": shared_server_step_norm,
+            "expert_to_shared_server_step_ratio": (
+                expert_server_step_norm / (shared_server_step_norm + self.EPS)
             ),
             "mean_expert_momentum_cosine": (
                 sum(momentum_cosines) / len(momentum_cosines)
