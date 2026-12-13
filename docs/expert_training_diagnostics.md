@@ -10,7 +10,7 @@ This run is a diagnostic baseline, not a new aggregation method. It observes the
 - model architecture, router decisions, or dataset partition;
 - client participation rate.
 
-The diagnostics callback receives detached routing tensors. Per-batch routing and gradient statistics are committed only after a successful optimizer step. Client update vectors are computed relative to the exact lookahead model broadcast to the client.
+The diagnostics callback receives detached routing tensors. Per-batch routing and gradient statistics are committed only after a successful optimizer step. Client update vectors are computed relative to the exact lookahead model broadcast to the client. Diagnostic callback, gradient-collection, and CSV-writing failures are isolated and logged; they must not prevent the ordinary client optimizer step or server aggregation.
 
 ## Fixed experiment configuration
 
@@ -67,13 +67,13 @@ One row per global round. Contains participating-client count, learning rate, lo
 
 ### `expert_round.csv`
 
-One row per expert per global round. Contains total routed-token exposure, CLS/Patch dispatch counts, gate mass, active-client fraction, consecutive inactive rounds, gradient norms, aggregated expert innovation norm relative to the lookahead broadcast, actual server-step norm from the pre-lookahead model, historical momentum norm, momentum/innovation cosine, signed projection ratio, norm ratio, and client-update conflict statistics.
+One row per expert per global round. Contains total routed-token exposure, CLS/Patch dispatch counts, gate mass, active-client fraction, consecutive inactive rounds, gradient norms, aggregated expert innovation norm relative to the lookahead broadcast, actual server-step norm from the pre-lookahead model, historical momentum norm, momentum/innovation cosine, signed projection ratio, norm ratio, and client-update conflict statistics. With Top-2 routing, each input token contributes two expert-dispatch slots; `token_exposure_ratio` is an expert's share of all dispatch slots in that MoE layer, so the ratios across experts sum to one.
 
 ### `client_expert.csv`
 
 One row per participating client, expert, and round. Contains the client ID, routed-token counts, CLS/Patch counts, client-local exposure ratios, gate statistics, router probability, average pre-clipping expert/FFN/classifier-head gradient norms, expert/FFN/head local update norms, cosine to pre-round historical momentum, and cosine to the mean client update.
 
-The classifier-head gradient is recorded separately because the expert classifier uses selected CLS-token expert outputs, while the FFN processes both CLS and Patch tokens.
+The classifier-head gradient is recorded separately because the expert classifier uses selected CLS-token expert outputs, while the FFN processes both CLS and Patch tokens. `mean_selected_gate` averages the normalized Top-2 gate assigned to each dispatch slot; `mean_router_probability` averages the full-router softmax probability over all input tokens. Gradient norms are averaged over successful local optimizer steps, with zero contribution for an expert that receives no gradient in a step.
 
 ### `client_layer.csv`
 
@@ -108,4 +108,4 @@ Aggregated innovations are client deltas measured from the FedACG-lookahead mode
 python -m unittest discover -s tests -p 'test_expert_activity_diagnostics.py'
 ```
 
-The tests cover Top-2 dispatch counts, CLS/Patch separation, gate mass, gradient collection, per-client update conflicts, CSV schemas, and the configured five-client participation count.
+The tests cover Top-2 dispatch counts, CLS/Patch separation, gate mass, gradient collection, callback-failure isolation, per-client update conflicts, unique CSV schemas, consecutive inactivity tracking, subset-class entropy normalization, spawn-pickleable diagnostics state, and the configured five-client participation count.
