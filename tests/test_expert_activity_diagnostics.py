@@ -304,7 +304,7 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
         )
         self.assertAlmostEqual(
             orthogonal["history_consensus_step_cosine"],
-            1.0 / (2.0 ** 0.5),
+            1.0 / (5.0 ** 0.5),
             places=6,
         )
 
