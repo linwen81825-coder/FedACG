@@ -201,14 +201,9 @@ class ExpertActivityDiagnosticsTest(unittest.TestCase):
                 )
 
             updated_state = {
-                key: value.detach().clone()
-                for key, value in previous_state.items()
+                key: previous_state[key] + self.server.global_momentum[key]
+                for key in previous_state
             }
-            for name, keys in self.groups.items():
-                for key in keys:
-                    updated_state[key] = (
-                        previous_state[key] + self.server.global_momentum[key]
-                    )
 
             client_expert_stats = [
                 self._client_stats(expert_names, 0),
