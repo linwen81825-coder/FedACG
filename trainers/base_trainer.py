@@ -83,29 +83,54 @@ class Trainer():
         if self.args.server.momentum > 0 or self.args.client.get('Dyn'):
             self.server.set_momentum(self.model)
 
-        # Optional diagnostics only: keep the original FedACG/equal-aggregation
-        # path intact and collect per-expert routing/momentum statistics.
+        # Observational diagnostics are opt-in and require the unchanged
+        # fixed-momentum FedACG/equal-aggregation baseline.
         self.expert_activity_diagnostics = None
-        activity_interval = int(self.args.server.get('expert_activity_log_interval', 0))
+        activity_interval = int(
+            self.args.server.get("expert_activity_log_interval", 0)
+        )
+        detail_interval = int(
+            self.args.server.get("expert_diagnostics_detail_interval", 20)
+        )
         if activity_interval < 0:
-            raise ValueError('expert_activity_log_interval must be nonnegative (0 disables diagnostics)')
+            raise ValueError(
+                "expert_activity_log_interval must be nonnegative (0 disables diagnostics)"
+            )
+        if detail_interval < 0:
+            raise ValueError(
+                "expert_diagnostics_detail_interval must be nonnegative"
+            )
         if activity_interval > 0:
-            if not self.args.server.get('FedACG') or self.args.server.momentum <= 0:
-                raise ValueError('expert activity diagnostics require FedACG with positive momentum')
-            if self.args.server.get('expert_aggregation', 'equal') != 'equal':
-                raise ValueError('expert activity diagnostics require expert_aggregation=equal')
-            if getattr(self.server, 'expert_momentum_mode', 'fixed') != 'fixed':
-                raise ValueError('expert activity diagnostics require fixed expert momentum')
+            if not self.args.server.get("FedACG") or self.args.server.momentum <= 0:
+                raise ValueError(
+                    "expert diagnostics require FedACG with positive momentum"
+                )
+            if self.args.server.get("expert_aggregation", "equal") != "equal":
+                raise ValueError(
+                    "expert diagnostics require expert_aggregation=equal"
+                )
+            if getattr(self.server, "expert_momentum_mode", "fixed") != "fixed":
+                raise ValueError(
+                    "expert diagnostics require fixed expert momentum"
+                )
+
+        self.datasets = datasets
+        self.local_dataset_split_ids = get_dataset(
+            self.args, self.datasets["train"], mode=self.args.split.mode
+        )
+        if activity_interval > 0:
             from servers.expert_activity_diagnostics import ExpertActivityDiagnostics
             self.expert_activity_diagnostics = ExpertActivityDiagnostics(
                 model=self.model,
-                output_path=self.exp_path / 'expert_activity_diagnostics.csv',
-                interval=activity_interval,
+                output_dir=self.exp_path / "diagnostics",
+                log_interval=activity_interval,
+                detail_interval=detail_interval,
                 total_rounds=self.global_rounds,
+                config=self.args,
+                train_dataset=self.datasets["train"],
+                client_split_ids=self.local_dataset_split_ids,
+                subset_classes=self.args.dataset.get("subset_classes"),
             )
-
-        self.datasets = datasets
-        self.local_dataset_split_ids = get_dataset(self.args, self.datasets['train'], mode=self.args.split.mode)
 
         test_loader = DataLoader(self.datasets["test"],
                                 batch_size=args.evaler.batch_size if args.evaler.batch_size > 0 else args.batch_size,
@@ -165,12 +190,20 @@ class Trainer():
             local_model, local_loss_dict = client.local_train(global_epoch=task['global_epoch'])
             active_mode = getattr(self.server, 'active_expert_aggregation', False)
             diagnostics_mode = self.expert_activity_diagnostics is not None
-            if active_mode or diagnostics_mode:
+            if diagnostics_mode:
+                result_queue.put((
+                    int(task["client_idx"]),
+                    local_model,
+                    local_loss_dict,
+                    client.expert_activity_stats,
+                    client.expert_token_counts,
+                ))
+            elif active_mode:
                 result_queue.put((
                     local_model,
                     local_loss_dict,
-                    client.active_experts if active_mode else None,
-                    client.expert_token_counts if diagnostics_mode else None,
+                    client.active_experts,
+                    client.expert_token_counts,
                 ))
             else:
                 result_queue.put((local_model, local_loss_dict))
@@ -195,7 +228,7 @@ class Trainer():
 
 
         for epoch in range(self.start_round, self.global_rounds):
-
+            round_started = time.time()
             self.lr_update(epoch=epoch)
 
             global_state_dict = copy.deepcopy(self.model.state_dict())
@@ -219,12 +252,51 @@ class Trainer():
             diagnostics_mode = self.expert_activity_diagnostics is not None
             client_active_experts = []
             client_expert_token_counts = []
+            diagnostic_client_ids = []
+            diagnostic_client_expert_stats = []
+            diagnostic_client_layer_stats = []
+            diagnostic_client_loss_by_id = {}
 
             # FedACG lookahead momentum
             if self.args.server.get('FedACG'):
                 assert(self.args.server.momentum > 0)
                 self.model= copy.deepcopy(self.server.FedACG_lookahead(copy.deepcopy(self.model)))
                 global_state_dict = copy.deepcopy(self.model.state_dict())
+
+            def consume_client_result(result):
+                if diagnostics_mode:
+                    (
+                        client_id,
+                        local_state_dict,
+                        local_loss_dict,
+                        activity_stats,
+                        token_counts,
+                    ) = result
+                    client_id = int(client_id)
+                    diagnostic_client_ids.append(client_id)
+                    activity_stats = activity_stats or {}
+                    diagnostic_client_expert_stats.append(
+                        activity_stats.get("experts", {})
+                    )
+                    diagnostic_client_layer_stats.append(
+                        activity_stats.get("layers", {})
+                    )
+                    diagnostic_client_loss_by_id[client_id] = local_loss_dict
+                    client_expert_token_counts.append(token_counts or {})
+                elif active_mode:
+                    local_state_dict, local_loss_dict = result[:2]
+                    client_active_experts.append(result[2])
+                else:
+                    local_state_dict, local_loss_dict = result
+
+                for loss_key in local_loss_dict:
+                    local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
+                local_models.append(local_state_dict)
+                for param_key in local_state_dict:
+                    local_weights[param_key].append(local_state_dict[param_key])
+                    local_deltas[param_key].append(
+                        local_state_dict[param_key] - global_state_dict[param_key]
+                    )
 
             # Client-side
             start = time.time()
@@ -243,39 +315,14 @@ class Trainer():
                     self.local_update(self.device, task_queue, result_queue)
 
                     result = result_queue.get()
-                    local_state_dict, local_loss_dict = result[:2]
-                    if active_mode:
-                        client_active_experts.append(result[2])
-                    if diagnostics_mode:
-                        client_expert_token_counts.append(result[3] or {})
-                    for loss_key in local_loss_dict:
-                        local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
-
-                    local_models.append(local_state_dict)
-
-                    for param_key in local_state_dict:
-                        local_weights[param_key].append(local_state_dict[param_key])
-                        local_deltas[param_key].append(local_state_dict[param_key] - global_state_dict[param_key])
+                    consume_client_result(result)
 
 
             if self.args.multiprocessing:
                 for _ in range(len(selected_client_ids)):
                     # Retrieve results from the queue
                     result = result_queue.get()
-                    local_state_dict, local_loss_dict = result[:2]
-                    if active_mode:
-                        client_active_experts.append(result[2])
-                    if diagnostics_mode:
-                        client_expert_token_counts.append(result[3] or {})
-                    for loss_key in local_loss_dict:
-                        local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
-
-                    local_models.append(local_state_dict)
-
-                    # If you want to save gpu memory, make sure that weights are not allocated to GPU
-                    for param_key in local_state_dict:
-                        local_weights[param_key].append(local_state_dict[param_key])
-                        local_deltas[param_key].append(local_state_dict[param_key] - global_state_dict[param_key])
+                    consume_client_result(result)
 
             logger.info(f"Global epoch {epoch}, Train End. Total Time: {time.time() - start:.2f}s")
 
@@ -300,14 +347,6 @@ class Trainer():
             updated_global_state_dict = self.server.aggregate(local_weights, local_deltas,
                                                               selected_client_ids, copy.deepcopy(global_state_dict), current_lr,
                                                               **aggregate_kwargs)
-            if diagnostics_mode:
-                self.expert_activity_diagnostics.record_round(
-                    round_index=epoch + 1,
-                    client_token_counts=client_expert_token_counts,
-                    participating_clients=len(selected_client_ids),
-                    momentum_before=momentum_before,
-                    server=self.server,
-                )
             if self.frozen_ablation_keys:
                 from models.expert_ablation import preserve_frozen_state
                 preserve_frozen_state(updated_global_state_dict, prev_model_weight,
@@ -321,8 +360,27 @@ class Trainer():
             wandb_dict['lr'] = self.lr
             
             model_device = next(self.model.parameters()).device
+            test_accuracy = None
             if self.args.eval.freq > 0 and epoch % self.args.eval.freq == 0:
-                self.evaluate(epoch=epoch, local_datasets=local_datasets)
+                evaluation = self.evaluate(epoch=epoch, local_datasets=local_datasets)
+                test_accuracy = evaluation.get("acc")
+
+            if diagnostics_mode:
+                self.expert_activity_diagnostics.record_round(
+                    round_index=epoch + 1,
+                    client_ids=diagnostic_client_ids,
+                    client_expert_stats=diagnostic_client_expert_stats,
+                    client_layer_stats=diagnostic_client_layer_stats,
+                    local_deltas=local_deltas,
+                    client_loss_by_id=diagnostic_client_loss_by_id,
+                    momentum_before=momentum_before,
+                    server=self.server,
+                    previous_model_state=prev_model_weight,
+                    updated_model_state=updated_global_state_dict,
+                    current_lr=current_lr,
+                    round_seconds=time.time() - round_started,
+                    test_accuracy=test_accuracy,
+                )
 
             if (self.args.save_freq > 0 and (epoch + 1) % self.args.save_freq == 0) or (epoch + 1 == self.args.trainer.global_rounds):
                 self.save_model(epoch=epoch)
