@@ -16,7 +16,11 @@ expert_momentum_ema_strength: 0.5
 expert_momentum_log_interval: 50
 
 # Observational diagnostics only; 0 disables. Does not change aggregation or training.
+# Writes expert/router round summaries every round; this controls console summaries.
 expert_activity_log_interval: 0
+# Detailed client-expert and client-router rows: first, every Nth and final round.
+# 0 disables the detailed client-level CSV files but keeps round-level summaries.
+expert_diagnostics_detail_interval: 20
 
 # 2x2 ablation: equal/consensus aggregation and fixed/consensus momentum.
 # active: equal-weight aggregation among clients that routed tokens to each expert.
