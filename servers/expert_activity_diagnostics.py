@@ -455,6 +455,29 @@ class ExpertActivityDiagnostics:
         if momentum_before is None:
             raise ValueError("Pre-aggregation momentum snapshot is required")
 
+        # Track inactivity across every round, even when detailed rows are
+        # sampled sparsely. This keeps consecutive_inactive_rounds exact.
+        round_expert_token_totals = {
+            expert_name: sum(
+                int(client_expert_stats[i].get(expert_name, {}).get("token_count", 0))
+                for i in range(count)
+            )
+            for expert_name in self.expert_groups
+        }
+        for expert_name, total_tokens in round_expert_token_totals.items():
+            if total_tokens == 0:
+                self.inactive_rounds[expert_name] += 1
+            else:
+                self.inactive_rounds[expert_name] = 0
+
+        should_record = (
+            round_index == 1
+            or round_index % self.interval == 0
+            or (self.total_rounds is not None and round_index == self.total_rounds)
+        )
+        if not should_record:
+            return
+
         expert_round_rows = []
         client_expert_rows = []
         client_layer_rows = []
@@ -463,10 +486,7 @@ class ExpertActivityDiagnostics:
         layer_token_totals = {}
         for expert_name in self.expert_groups:
             layer_name = expert_name.rsplit(".experts.", 1)[0]
-            total = sum(
-                int(client_expert_stats[i].get(expert_name, {}).get("token_count", 0))
-                for i in range(count)
-            )
+            total = round_expert_token_totals[expert_name]
             layer_token_totals[layer_name] = layer_token_totals.get(layer_name, 0) + total
 
         for expert_name, keys in self.expert_groups.items():
@@ -584,10 +604,6 @@ class ExpertActivityDiagnostics:
                 })
 
             layer_total = layer_token_totals.get(layer_name, 0)
-            if total_tokens == 0:
-                self.inactive_rounds[expert_name] += 1
-            else:
-                self.inactive_rounds[expert_name] = 0
             expert_round_rows.append({
                 "round": int(round_index),
                 "moe_layer": layer_name,
@@ -844,10 +860,7 @@ class ExpertActivityDiagnostics:
         self._write_rows("client_round.csv", self.CLIENT_ROUND_FIELDS, client_round_rows)
         self._write_rows("round_summary.csv", self.ROUND_FIELDS, [round_row])
 
-        if (
-            round_index % self.interval == 0
-            or (self.total_rounds is not None and round_index == self.total_rounds)
-        ):
+        if should_record:
             logger.info(
                 "[ExpertDiagnostics round=%d] clients=%d expert_delta=%.4e "
                 "shared_delta=%.4e mean_momentum_cosine=%s mean_client_conflict=%s",
