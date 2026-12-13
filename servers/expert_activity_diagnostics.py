@@ -1,248 +1,654 @@
-"""Diagnostics for expert routing exposure and historical-momentum effectiveness.
+"""Comprehensive observational diagnostics for federated Switch-MoE training.
 
-This module is observational only. It does not modify aggregation, momentum,
-lookahead, client optimization, or model parameters.
+No diagnostic value is fed back into routing, local optimization, aggregation,
+or server momentum. Client updates are measured relative to the exact
+FedACG-lookahead model broadcast to that client.
 """
 import csv
+import json
 import logging
 import math
+import subprocess
+from collections import Counter
 from pathlib import Path
 
 import torch
 
 from models.expert_parameters import switch_expert_parameter_groups
+from models.switch_transformer import TopKMoE
 
 logger = logging.getLogger(__name__)
 
 
 class ExpertActivityDiagnostics:
-    """Write one CSV row per expert and global round.
-
-    Token counts are accumulated over successful local optimizer steps, local
-    epochs, and all participating clients. Momentum statistics use the
-    pre-aggregation server momentum m^t and the current aggregated update
-    Delta^t, so they measure the historical signal that was available for the
-    current round rather than the already-updated momentum m^{t+1}.
-    """
+    """Write experiment-, round-, client-, and expert-level diagnostic files."""
 
     EPS = 1e-12
-    FIELDNAMES = (
-        "round",
-        "moe_layer",
-        "expert_id",
-        "expert_name",
-        "token_count",
-        "layer_token_total",
-        "token_exposure_ratio",
-        "active_clients",
-        "participating_clients",
-        "active_client_fraction",
-        "consecutive_inactive_rounds",
-        "momentum_beta",
-        "momentum_norm",
-        "update_norm",
-        "momentum_update_cosine",
-        "momentum_projection_ratio",
+
+    CLIENT_EXPERT_FIELDS = (
+        "round", "client_id", "moe_layer", "expert_id", "expert_name",
+        "token_count", "cls_token_count", "patch_token_count",
+        "client_layer_token_count", "token_exposure_ratio",
+        "cls_exposure_ratio", "patch_exposure_ratio",
+        "gate_mass", "cls_gate_mass", "patch_gate_mass",
+        "mean_selected_gate", "mean_router_probability",
+        "grad_norm_mean", "ffn_grad_norm_mean", "head_grad_norm_mean",
+        "expert_update_norm", "ffn_update_norm", "head_update_norm",
+        "delta_momentum_cosine", "delta_mean_cosine",
+    )
+    EXPERT_ROUND_FIELDS = (
+        "round", "moe_layer", "expert_id", "expert_name",
+        "token_count", "layer_token_total", "token_exposure_ratio",
+        "cls_token_count", "patch_token_count",
+        "cls_exposure_ratio", "patch_exposure_ratio",
+        "gate_mass", "mean_selected_gate", "mean_router_probability",
+        "active_clients", "participating_clients", "active_client_fraction",
+        "mean_grad_norm", "mean_ffn_grad_norm", "mean_head_grad_norm",
+        "global_update_norm", "momentum_norm", "momentum_beta",
+        "momentum_update_cosine", "momentum_projection_ratio",
         "momentum_update_norm_ratio",
+        "mean_client_update_norm", "std_client_update_norm",
+        "mean_client_to_mean_cosine", "pairwise_cosine_mean",
+        "pairwise_conflict_rate",
+    )
+    CLIENT_LAYER_FIELDS = (
+        "round", "client_id", "moe_layer", "token_positions",
+        "router_entropy", "router_load_cv", "router_importance_cv",
+        "router_grad_norm_mean", "router_update_norm",
+        "router_momentum_norm", "router_momentum_cosine",
+        "router_delta_mean_cosine",
+    )
+    ROUND_FIELDS = (
+        "round", "participating_clients", "learning_rate",
+        "mean_local_loss", "std_local_loss", "min_local_loss", "max_local_loss",
+        "test_accuracy", "expert_delta_norm", "shared_delta_norm",
+        "expert_to_shared_delta_ratio", "mean_expert_momentum_cosine",
+        "mean_expert_pairwise_conflict_rate", "round_seconds",
     )
 
-    def __init__(self, model, output_path, interval=50, total_rounds=None):
-        self.expert_groups = switch_expert_parameter_groups(model)
-        if not self.expert_groups:
-            raise ValueError("Expert activity diagnostics require Switch Transformer experts")
-        self.output_path = Path(output_path)
+    def __init__(self, model, output_dir, interval=50, total_rounds=None):
+        self.model = model
+        self.output_dir = Path(output_dir)
         self.interval = int(interval)
         self.total_rounds = int(total_rounds) if total_rounds is not None else None
         if self.interval <= 0:
             raise ValueError("diagnostic interval must be positive")
-        self.inactive_rounds = {name: 0 for name in self.expert_groups}
-        # Open lazily: Trainer.local_update may be spawned in multiprocessing
-        # mode, and a live file handle must not be part of the pickled Trainer.
-        self._file = None
-        self._writer = None
+
+        self.expert_groups = switch_expert_parameter_groups(model)
+        self.expert_ffn_groups = {
+            name: frozenset(key for key in keys if ".head." not in key)
+            for name, keys in self.expert_groups.items()
+        }
+        self.expert_head_groups = {
+            name: frozenset(key for key in keys if ".head." in key)
+            for name, keys in self.expert_groups.items()
+        }
+        self.router_groups = {}
+        for module_name, module in model.named_modules():
+            if isinstance(module, TopKMoE):
+                layer_name = module_name or "moe"
+                prefix = f"{module_name}." if module_name else ""
+                self.router_groups[layer_name] = frozenset(
+                    f"{prefix}router.{parameter_name}"
+                    for parameter_name, _ in module.router.named_parameters()
+                )
+
+        self._handles = {}
+        self._writers = {}
+        self._files = {}
+        self._round_count = 0
 
     @staticmethod
-    def _flatten(state_dict, parameter_keys):
-        return torch.cat([
+    def _flatten_state(state_dict, keys):
+        tensors = [
             state_dict[key].detach().reshape(-1).to(device="cpu", dtype=torch.float32)
-            for key in sorted(parameter_keys)
-        ])
+            for key in sorted(keys)
+        ]
+        return torch.cat(tensors) if tensors else torch.zeros(0, dtype=torch.float32)
 
-    @torch.no_grad()
+    @staticmethod
+    def _flatten_client_delta(local_deltas, keys, client_position):
+        tensors = [
+            local_deltas[key][client_position].detach().reshape(-1).to(
+                device="cpu", dtype=torch.float32
+            )
+            for key in sorted(keys)
+        ]
+        return torch.cat(tensors) if tensors else torch.zeros(0, dtype=torch.float32)
+
+    @staticmethod
+    def _norm(vector):
+        return float(torch.linalg.vector_norm(vector).item())
+
+    @classmethod
+    def _cosine(cls, left, right):
+        if left.numel() == 0 or right.numel() == 0:
+            return None
+        left_norm = cls._norm(left)
+        right_norm = cls._norm(right)
+        if left_norm <= cls.EPS or right_norm <= cls.EPS:
+            return None
+        value = float(torch.dot(left, right).item() / (left_norm * right_norm))
+        return max(-1.0, min(1.0, value)) if math.isfinite(value) else None
+
+    @classmethod
+    def _momentum_metrics(cls, momentum, update, beta):
+        momentum_norm = cls._norm(momentum)
+        update_norm = cls._norm(update)
+        cosine = cls._cosine(momentum, update)
+        projection = (
+            beta * float(torch.dot(momentum, update).item())
+            / (update_norm * update_norm + cls.EPS)
+        )
+        ratio = beta * momentum_norm / (update_norm + cls.EPS)
+        return {
+            "momentum_norm": momentum_norm,
+            "update_norm": update_norm,
+            "momentum_update_cosine": cosine,
+            "momentum_projection_ratio": projection if math.isfinite(projection) else None,
+            "momentum_update_norm_ratio": ratio if math.isfinite(ratio) else None,
+        }
+
+    @staticmethod
+    def _pairwise_metrics(vectors):
+        similarities = []
+        for i in range(len(vectors)):
+            for j in range(i + 1, len(vectors)):
+                value = ExpertActivityDiagnostics._cosine(vectors[i], vectors[j])
+                if value is not None:
+                    similarities.append(value)
+        if not similarities:
+            return None, None
+        return (
+            sum(similarities) / len(similarities),
+            sum(value < 0 for value in similarities) / len(similarities),
+        )
+
     def snapshot_momentum(self, server):
-        """Snapshot m^t before aggregation updates the server momentum buffer."""
+        """Snapshot pre-aggregation momentum for experts and routers."""
         if not hasattr(server, "global_momentum"):
             raise ValueError("FedACG global momentum is unavailable")
         return {
-            name: self._flatten(server.global_momentum, keys)
-            for name, keys in self.expert_groups.items()
+            "experts": {
+                name: self._flatten_state(server.global_momentum, keys)
+                for name, keys in self.expert_groups.items()
+            },
+            "routers": {
+                name: self._flatten_state(server.global_momentum, keys)
+                for name, keys in self.router_groups.items()
+            },
         }
 
-    def _ensure_writer(self):
-        if self._writer is None:
-            self.output_path.parent.mkdir(parents=True, exist_ok=True)
-            self._file = self.output_path.open("w", newline="", encoding="utf-8")
-            self._writer = csv.DictWriter(self._file, fieldnames=self.FIELDNAMES)
-            self._writer.writeheader()
-
-    @torch.no_grad()
-    def record_round(
-        self,
-        round_index,
-        client_token_counts,
-        participating_clients,
-        momentum_before,
-        server,
-    ):
-        if len(client_token_counts) != participating_clients:
-            raise ValueError(
-                "Expected one expert token-count dictionary per participating client"
+    def _write_rows(self, filename, fields, rows):
+        if not rows:
+            return
+        if filename not in self._writers:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            file_handle = (self.output_dir / filename).open(
+                "w", newline="", encoding="utf-8"
             )
+            writer = csv.DictWriter(file_handle, fieldnames=fields)
+            writer.writeheader()
+            self._files[filename] = file_handle
+            self._writers[filename] = writer
+        self._writers[filename].writerows(rows)
+        self._files[filename].flush()
+
+    def write_run_metadata(self, config, train_dataset, client_split_ids,
+                           num_clients, participation_rate, subset_classes=None):
+        """Write resolved experiment settings and one-time client label profiles."""
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            git_commit = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                capture_output=True, text=True, check=False,
+            ).stdout.strip() or None
+        except Exception:
+            git_commit = None
+
+        parameter_counts = {
+            name: sum(parameter.numel() for parameter in module.parameters())
+            for name, module in self.model.named_modules()
+            if isinstance(module, TopKMoE)
+        }
+        all_parameter_count = sum(p.numel() for p in self.model.parameters())
+        expert_parameter_count = sum(
+            p.numel() for name, p in self.model.named_parameters()
+            if any(name in keys for keys in self.expert_groups.values())
+        )
+        router_parameter_count = sum(
+            p.numel() for name, p in self.model.named_parameters()
+            if any(name in keys for keys in self.router_groups.values())
+        )
+
+        metadata = {
+            "git_commit": git_commit,
+            "num_clients": int(num_clients),
+            "participation_rate": float(participation_rate),
+            "effective_clients_per_round": max(
+                int(float(participation_rate) * int(num_clients)), 1
+            ),
+            "total_model_parameters": int(all_parameter_count),
+            "expert_parameters": int(expert_parameter_count),
+            "router_parameters": int(router_parameter_count),
+            "shared_parameters_excluding_experts_and_routers": int(
+                all_parameter_count - expert_parameter_count - router_parameter_count
+            ),
+            "moe_module_parameter_counts": parameter_counts,
+            "config": config,
+        }
+        with (self.output_dir / "run_config.json").open(
+            "w", encoding="utf-8"
+        ) as handle:
+            json.dump(metadata, handle, ensure_ascii=False, indent=2, default=str)
+
+        targets = getattr(train_dataset, "targets", None)
+        if targets is None:
+            targets = getattr(train_dataset, "labels", None)
+        if targets is None:
+            targets = [train_dataset[index][1] for index in range(len(train_dataset))]
+        if torch.is_tensor(targets):
+            targets = targets.detach().cpu().tolist()
+        else:
+            targets = list(targets)
+        targets = [int(value.item()) if torch.is_tensor(value) else int(value)
+                   for value in targets]
+
+        class_ids = sorted(set(targets))
+        class_names = getattr(train_dataset, "classes", None)
+        allowed_classes = (
+            set(int(value) for value in subset_classes)
+            if subset_classes is not None else None
+        )
+        profile_fields = [
+            "client_id", "sample_count", "num_classes_present",
+            "label_entropy", "normalized_label_entropy", "max_class_fraction",
+        ] + [f"class_{class_id}_count" for class_id in class_ids]
+        profile_rows = []
+        for client_id, indices in sorted(client_split_ids.items()):
+            counts = Counter()
+            for index in indices:
+                label = targets[int(index)]
+                if allowed_classes is None or label in allowed_classes:
+                    counts[label] += 1
+            sample_count = sum(counts.values())
+            probabilities = [
+                count / sample_count for count in counts.values()
+            ] if sample_count else []
+            entropy = -sum(p * math.log(p) for p in probabilities if p > 0)
+            normalized_entropy = (
+                entropy / math.log(len(class_ids)) if len(class_ids) > 1 else 0.0
+            )
+            row = {
+                "client_id": int(client_id),
+                "sample_count": int(sample_count),
+                "num_classes_present": len(counts),
+                "label_entropy": entropy,
+                "normalized_label_entropy": normalized_entropy,
+                "max_class_fraction": (
+                    max(counts.values()) / sample_count if sample_count else 0.0
+                ),
+            }
+            row.update({
+                f"class_{class_id}_count": int(counts.get(class_id, 0))
+                for class_id in class_ids
+            })
+            profile_rows.append(row)
+        self._write_rows("client_data_profile.csv", profile_fields, profile_rows)
+
+    def record_round(self, round_index, client_ids, client_expert_stats,
+                     client_layer_stats, local_deltas, local_loss_dicts,
+                     momentum_before, server, current_lr, round_seconds,
+                     test_accuracy=None):
+        """Record one completed round; all client arrays use result-arrival order."""
+        count = len(client_ids)
+        if count == 0:
+            raise ValueError("Cannot diagnose a round with no participating clients")
+        if len(client_expert_stats) != count or len(client_layer_stats) != count:
+            raise ValueError("Client diagnostic records must align with client update order")
         if momentum_before is None:
             raise ValueError("Pre-aggregation momentum snapshot is required")
 
-        token_counts = {}
-        active_clients = {}
-        layer_totals = {}
-        for name in self.expert_groups:
-            per_client = [
-                int(client_counts.get(name, 0) or 0)
-                for client_counts in client_token_counts
+        expert_vectors = {}
+        expert_client_metrics = {}
+        expert_round_rows = []
+        client_expert_rows = []
+        client_layer_rows = []
+
+        layer_token_totals = {}
+        for expert_name in self.expert_groups:
+            layer_name = expert_name.rsplit(".experts.", 1)[0]
+            total = sum(
+                int(client_expert_stats[i].get(expert_name, {}).get("token_count", 0))
+                for i in range(count)
+            )
+            layer_token_totals[layer_name] = layer_token_totals.get(layer_name, 0) + total
+
+        for expert_name, keys in self.expert_groups.items():
+            layer_name, expert_id = expert_name.rsplit(".experts.", 1)
+            ffn_keys = self.expert_ffn_groups[expert_name]
+            head_keys = self.expert_head_groups[expert_name]
+            vectors = [
+                self._flatten_client_delta(local_deltas, keys, i)
+                for i in range(count)
             ]
-            if any(value < 0 for value in per_client):
-                raise ValueError("Expert token counts must be nonnegative")
-            token_counts[name] = sum(per_client)
-            active_clients[name] = sum(value > 0 for value in per_client)
-            layer = name.rsplit(".experts.", 1)[0]
-            layer_totals[layer] = layer_totals.get(layer, 0) + token_counts[name]
+            mean_vector = torch.stack(vectors, dim=0).mean(dim=0)
+            expert_vectors[expert_name] = vectors
+            mean_cosines = [self._cosine(vector, mean_vector) for vector in vectors]
+            valid_mean_cosines = [value for value in mean_cosines if value is not None]
+            pairwise_mean, pairwise_conflict = self._pairwise_metrics(vectors)
 
-        rows = []
-        for name, keys in self.expert_groups.items():
-            layer, expert_id = name.rsplit(".experts.", 1)
-            total_tokens = token_counts[name]
-            layer_token_total = layer_totals[layer]
-            active_count = active_clients[name]
-            if total_tokens == 0:
-                self.inactive_rounds[name] += 1
-            else:
-                self.inactive_rounds[name] = 0
-
-            old_momentum = momentum_before[name]
-            current_update = self._flatten(server.global_delta, keys)
-            momentum_norm = float(torch.linalg.vector_norm(old_momentum).item())
-            update_norm = float(torch.linalg.vector_norm(current_update).item())
+            momentum = momentum_before["experts"][expert_name]
+            global_update = self._flatten_state(server.global_delta, keys)
             beta = float(server._momentum_coefficient(sorted(keys)[0]))
+            momentum_metrics = self._momentum_metrics(momentum, global_update, beta)
 
-            cosine = None
-            if (
-                math.isfinite(momentum_norm)
-                and math.isfinite(update_norm)
-                and momentum_norm > self.EPS
-                and update_norm > self.EPS
-            ):
-                cosine_value = float(
-                    torch.dot(old_momentum, current_update).item()
-                    / (momentum_norm * update_norm)
+            client_update_norms = [self._norm(vector) for vector in vectors]
+            client_gradient_norms = []
+            client_ffn_gradient_norms = []
+            client_head_gradient_norms = []
+            total_tokens = 0
+            total_cls_tokens = 0
+            total_patch_tokens = 0
+            total_gate_mass = 0.0
+            active_clients = 0
+
+            for i, client_id in enumerate(client_ids):
+                stats = client_expert_stats[i].get(expert_name, {})
+                token_count = int(stats.get("token_count", 0))
+                cls_count = int(stats.get("cls_token_count", 0))
+                patch_count = int(stats.get("patch_token_count", 0))
+                total_tokens += token_count
+                total_cls_tokens += cls_count
+                total_patch_tokens += patch_count
+                total_gate_mass += float(stats.get("gate_mass", 0.0))
+                active_clients += int(token_count > 0)
+
+                client_layer_token_count = sum(
+                    int(client_expert_stats[i].get(
+                        f"{layer_name}.experts.{expert_index}", {}
+                    ).get("token_count", 0))
+                    for expert_index in range(
+                        max(
+                            int(name.rsplit(".experts.", 1)[1])
+                            for name in self.expert_groups
+                            if name.startswith(layer_name + ".experts.")
+                        ) + 1
+                    )
                 )
-                if math.isfinite(cosine_value):
-                    cosine = max(-1.0, min(1.0, cosine_value))
-
-            # Keep the epsilon-stabilized ratio defined even when Delta^t=0:
-            # this is precisely when a nonzero historical lookahead can dominate.
-            ratio = None
-            if math.isfinite(momentum_norm) and math.isfinite(update_norm):
-                ratio = beta * momentum_norm / (update_norm + self.EPS)
-
-            projection_ratio = None
-            if math.isfinite(update_norm):
-                projection_ratio = (
-                    beta * float(torch.dot(old_momentum, current_update).item())
-                    / (update_norm * update_norm + self.EPS)
+                vector = vectors[i]
+                momentum_cosine = self._cosine(vector, momentum)
+                ffn_norm = self._norm(
+                    self._flatten_client_delta(local_deltas, ffn_keys, i)
                 )
-                if not math.isfinite(projection_ratio):
-                    projection_ratio = None
+                head_norm = self._norm(
+                    self._flatten_client_delta(local_deltas, head_keys, i)
+                ) if head_keys else 0.0
 
-            row = {
+                grad_norm = float(stats.get("grad_norm_mean", 0.0))
+                ffn_grad_norm = float(stats.get("ffn_grad_norm_mean", 0.0))
+                head_grad_norm = float(stats.get("head_grad_norm_mean", 0.0))
+                client_gradient_norms.append(grad_norm)
+                client_ffn_gradient_norms.append(ffn_grad_norm)
+                client_head_gradient_norms.append(head_grad_norm)
+
+                client_expert_rows.append({
+                    "round": int(round_index),
+                    "client_id": int(client_id),
+                    "moe_layer": layer_name,
+                    "expert_id": expert_id,
+                    "expert_name": expert_name,
+                    "token_count": token_count,
+                    "cls_token_count": cls_count,
+                    "patch_token_count": patch_count,
+                    "client_layer_token_count": client_layer_token_count,
+                    "token_exposure_ratio": (
+                        token_count / client_layer_token_count
+                        if client_layer_token_count else 0.0
+                    ),
+                    "cls_exposure_ratio": (
+                        cls_count / (cls_count + patch_count)
+                        if cls_count + patch_count else 0.0
+                    ),
+                    "patch_exposure_ratio": (
+                        patch_count / (cls_count + patch_count)
+                        if cls_count + patch_count else 0.0
+                    ),
+                    "gate_mass": float(stats.get("gate_mass", 0.0)),
+                    "cls_gate_mass": float(stats.get("cls_gate_mass", 0.0)),
+                    "patch_gate_mass": float(stats.get("patch_gate_mass", 0.0)),
+                    "mean_selected_gate": float(stats.get("mean_selected_gate", 0.0)),
+                    "mean_router_probability": float(
+                        stats.get("mean_router_probability", 0.0)
+                    ),
+                    "grad_norm_mean": grad_norm,
+                    "ffn_grad_norm_mean": ffn_grad_norm,
+                    "head_grad_norm_mean": head_grad_norm,
+                    "expert_update_norm": client_update_norms[i],
+                    "ffn_update_norm": ffn_norm,
+                    "head_update_norm": head_norm,
+                    "delta_momentum_cosine": (
+                        "" if momentum_cosine is None else momentum_cosine
+                    ),
+                    "delta_mean_cosine": (
+                        "" if mean_cosines[i] is None else mean_cosines[i]
+                    ),
+                })
+
+            layer_total = layer_token_totals.get(layer_name, 0)
+            expert_round_rows.append({
                 "round": int(round_index),
-                "moe_layer": layer,
+                "moe_layer": layer_name,
                 "expert_id": expert_id,
-                "expert_name": name,
+                "expert_name": expert_name,
                 "token_count": total_tokens,
-                "layer_token_total": layer_token_total,
+                "layer_token_total": layer_total,
                 "token_exposure_ratio": (
-                    total_tokens / layer_token_total if layer_token_total else 0.0
+                    total_tokens / layer_total if layer_total else 0.0
                 ),
-                "active_clients": active_count,
-                "participating_clients": int(participating_clients),
-                "active_client_fraction": (
-                    active_count / participating_clients if participating_clients else 0.0
+                "cls_token_count": total_cls_tokens,
+                "patch_token_count": total_patch_tokens,
+                "cls_exposure_ratio": (
+                    total_cls_tokens / (total_cls_tokens + total_patch_tokens)
+                    if total_cls_tokens + total_patch_tokens else 0.0
                 ),
-                "consecutive_inactive_rounds": self.inactive_rounds[name],
+                "patch_exposure_ratio": (
+                    total_patch_tokens / (total_cls_tokens + total_patch_tokens)
+                    if total_cls_tokens + total_patch_tokens else 0.0
+                ),
+                "gate_mass": total_gate_mass,
+                "mean_selected_gate": (
+                    total_gate_mass / total_tokens if total_tokens else 0.0
+                ),
+                "mean_router_probability": (
+                    sum(float(client_expert_stats[i].get(expert_name, {}).get(
+                        "mean_router_probability", 0.0
+                    )) for i in range(count)) / count
+                ),
+                "active_clients": active_clients,
+                "participating_clients": count,
+                "active_client_fraction": active_clients / count,
+                "mean_grad_norm": (
+                    sum(client_gradient_norms) / count if client_gradient_norms else 0.0
+                ),
+                "mean_ffn_grad_norm": (
+                    sum(client_ffn_gradient_norms) / count
+                    if client_ffn_gradient_norms else 0.0
+                ),
+                "mean_head_grad_norm": (
+                    sum(client_head_gradient_norms) / count
+                    if client_head_gradient_norms else 0.0
+                ),
+                "global_update_norm": momentum_metrics["update_norm"],
+                "momentum_norm": momentum_metrics["momentum_norm"],
                 "momentum_beta": beta,
-                "momentum_norm": momentum_norm,
-                "update_norm": update_norm,
-                "momentum_update_cosine": cosine,
-                "momentum_projection_ratio": projection_ratio,
-                "momentum_update_norm_ratio": ratio,
+                "momentum_update_cosine": (
+                    "" if momentum_metrics["momentum_update_cosine"] is None
+                    else momentum_metrics["momentum_update_cosine"]
+                ),
+                "momentum_projection_ratio": (
+                    "" if momentum_metrics["momentum_projection_ratio"] is None
+                    else momentum_metrics["momentum_projection_ratio"]
+                ),
+                "momentum_update_norm_ratio": (
+                    "" if momentum_metrics["momentum_update_norm_ratio"] is None
+                    else momentum_metrics["momentum_update_norm_ratio"]
+                ),
+                "mean_client_update_norm": (
+                    sum(client_update_norms) / count if client_update_norms else 0.0
+                ),
+                "std_client_update_norm": (
+                    float(torch.tensor(client_update_norms).std(unbiased=False).item())
+                    if client_update_norms else 0.0
+                ),
+                "mean_client_to_mean_cosine": (
+                    sum(valid_mean_cosines) / len(valid_mean_cosines)
+                    if valid_mean_cosines else ""
+                ),
+                "pairwise_cosine_mean": (
+                    "" if pairwise_mean is None else pairwise_mean
+                ),
+                "pairwise_conflict_rate": (
+                    "" if pairwise_conflict is None else pairwise_conflict
+                ),
+            })
+
+            expert_client_metrics[expert_name] = {
+                "pairwise_conflict_rate": pairwise_conflict,
+                "momentum_cosine": momentum_metrics["momentum_update_cosine"],
             }
-            rows.append(row)
 
-        self._ensure_writer()
-        self._writer.writerows(rows)
-        self._file.flush()
+        for layer_name, keys in self.router_groups.items():
+            momentum = momentum_before["routers"][layer_name]
+            global_update = self._flatten_state(server.global_delta, keys)
+            beta = float(server._momentum_coefficient(sorted(keys)[0]))
+            momentum_metrics = self._momentum_metrics(momentum, global_update, beta)
+            for i, client_id in enumerate(client_ids):
+                stats = client_layer_stats[i].get(layer_name, {})
+                vector = self._flatten_client_delta(local_deltas, keys, i)
+                client_layer_rows.append({
+                    "round": int(round_index),
+                    "client_id": int(client_id),
+                    "moe_layer": layer_name,
+                    "token_positions": int(stats.get("token_positions", 0)),
+                    "router_entropy": float(stats.get("router_entropy", 0.0)),
+                    "router_load_cv": float(stats.get("router_load_cv", 0.0)),
+                    "router_importance_cv": float(
+                        stats.get("router_importance_cv", 0.0)
+                    ),
+                    "router_grad_norm_mean": float(
+                        stats.get("router_grad_norm_mean", 0.0)
+                    ),
+                    "router_update_norm": self._norm(vector),
+                    "router_momentum_norm": momentum_metrics["momentum_norm"],
+                    "router_momentum_cosine": (
+                        "" if self._cosine(vector, momentum) is None
+                        else self._cosine(vector, momentum)
+                    ),
+                    "router_delta_mean_cosine": (
+                        "" if self._cosine(
+                            vector,
+                            torch.stack([
+                                self._flatten_client_delta(local_deltas, keys, j)
+                                for j in range(count)
+                            ]).mean(dim=0)
+                        ) is None else self._cosine(
+                            vector,
+                            torch.stack([
+                                self._flatten_client_delta(local_deltas, keys, j)
+                                for j in range(count)
+                            ]).mean(dim=0)
+                        )
+                    ),
+                })
 
+        expert_delta_squared = sum(
+            float(server.global_delta[key].detach().float().pow(2).sum().item())
+            for keys in self.expert_groups.values() for key in keys
+        )
+        all_expert_keys = set(
+            key for keys in self.expert_groups.values() for key in keys
+        )
+        shared_delta_squared = sum(
+            float(value.detach().float().pow(2).sum().item())
+            for key, value in server.global_delta.items()
+            if key not in all_expert_keys
+        )
+        expert_delta_norm = math.sqrt(expert_delta_squared)
+        shared_delta_norm = math.sqrt(shared_delta_squared)
+
+        loss_values = []
+        for values in local_loss_dicts.values():
+            loss_values.extend(float(value) for value in values)
+        if loss_values:
+            loss_tensor = torch.tensor(loss_values, dtype=torch.float64)
+            loss_mean = float(loss_tensor.mean().item())
+            loss_std = float(loss_tensor.std(unbiased=False).item())
+            loss_min = min(loss_values)
+            loss_max = max(loss_values)
+        else:
+            loss_mean = loss_std = loss_min = loss_max = ""
+
+        momentum_cosines = [
+            row["momentum_update_cosine"] for row in expert_round_rows
+            if row["momentum_update_cosine"] != ""
+        ]
+        conflict_rates = [
+            row["pairwise_conflict_rate"] for row in expert_round_rows
+            if row["pairwise_conflict_rate"] != ""
+        ]
+        round_row = {
+            "round": int(round_index),
+            "participating_clients": count,
+            "learning_rate": float(current_lr),
+            "mean_local_loss": loss_mean,
+            "std_local_loss": loss_std,
+            "min_local_loss": loss_min,
+            "max_local_loss": loss_max,
+            "test_accuracy": "" if test_accuracy is None else float(test_accuracy),
+            "expert_delta_norm": expert_delta_norm,
+            "shared_delta_norm": shared_delta_norm,
+            "expert_to_shared_delta_ratio": (
+                expert_delta_norm / (shared_delta_norm + self.EPS)
+            ),
+            "mean_expert_momentum_cosine": (
+                sum(momentum_cosines) / len(momentum_cosines)
+                if momentum_cosines else ""
+            ),
+            "mean_expert_pairwise_conflict_rate": (
+                sum(conflict_rates) / len(conflict_rates)
+                if conflict_rates else ""
+            ),
+            "round_seconds": float(round_seconds),
+        }
+
+        self._write_rows("client_expert.csv", self.CLIENT_EXPERT_FIELDS, client_expert_rows)
+        self._write_rows("expert_round.csv", self.EXPERT_ROUND_FIELDS, expert_round_rows)
+        self._write_rows("client_layer.csv", self.CLIENT_LAYER_FIELDS, client_layer_rows)
+        self._write_rows("round_summary.csv", self.ROUND_FIELDS, [round_row])
+
+        self._round_count += 1
         if (
             round_index % self.interval == 0
             or (self.total_rounds is not None and round_index == self.total_rounds)
         ):
-            self._log_round(round_index, rows)
-
-    @staticmethod
-    def _format_optional(value):
-        return "NA" if value is None else f"{value:.3f}"
-
-    def _log_round(self, round_index, rows):
-        by_layer = {}
-        for row in rows:
-            by_layer.setdefault(row["moe_layer"], []).append(row)
-
-        for layer in sorted(by_layer):
-            layer_rows = sorted(by_layer[layer], key=lambda row: int(row["expert_id"]))
-            exposure = ",".join(
-                f"{row['token_exposure_ratio']:.3f}" for row in layer_rows
-            )
-            active = ",".join(str(row["active_clients"]) for row in layer_rows)
-            cosine = ",".join(
-                self._format_optional(row["momentum_update_cosine"])
-                for row in layer_rows
-            )
-            projection = ",".join(
-                self._format_optional(row["momentum_projection_ratio"])
-                for row in layer_rows
-            )
-            ratio = ",".join(
-                self._format_optional(row["momentum_update_norm_ratio"])
-                for row in layer_rows
-            )
-            inactive = ",".join(
-                str(row["consecutive_inactive_rounds"]) for row in layer_rows
+            logger.info(
+                "[ExpertDiagnostics round=%d] clients=%d expert_delta=%.4e "
+                "shared_delta=%.4e mean_momentum_cosine=%s mean_client_conflict=%s",
+                round_index, count, expert_delta_norm, shared_delta_norm,
+                round_row["mean_expert_momentum_cosine"],
+                round_row["mean_expert_pairwise_conflict_rate"],
             )
             logger.info(
-                "[ExpertActivity round=%d] layer=%s exposure=[%s] "
-                "active_clients=[%s] momentum_update_cosine=[%s] "
-                "momentum_projection_ratio=[%s] beta_momentum_update_ratio=[%s] "
-                "inactive_rounds=[%s]",
-                round_index, layer, exposure, active, cosine, projection, ratio, inactive,
+                "[ExpertDiagnostics] output_dir=%s | client_expert=%d rows, "
+                "expert_round=%d rows, client_layer=%d rows",
+                self.output_dir, len(client_expert_rows), len(expert_round_rows),
+                len(client_layer_rows),
             )
 
-        logger.info(
-            "[ExpertActivityDiagnostics] CSV=%s (one row per expert per round)",
-            self.output_path,
-        )
-
     def close(self):
-        if self._file is not None:
-            self._file.flush()
-            self._file.close()
-            self._file = None
-            self._writer = None
+        for file_handle in self._files.values():
+            file_handle.flush()
+            file_handle.close()
+        self._files.clear()
+        self._writers.clear()
