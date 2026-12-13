@@ -226,15 +226,16 @@ class ExpertActivity:
                 totals["active_optimizer_steps"] += 1
 
             gradients = self.batch_expert_gradients.get(name, {})
-            for key, field in (
-                ("ffn", "ffn_grad_norm"),
-                ("head", "head_grad_norm"),
-                ("total", "total_grad_norm"),
-            ):
-                value = gradients.get(key)
-                if value is not None and math.isfinite(value):
-                    totals[field + "_sum"] += value
-                    totals[field + "_observations"] += 1
+            if name in self.batch:
+                for key, field in (
+                    ("ffn", "ffn_grad_norm"),
+                    ("head", "head_grad_norm"),
+                    ("total", "total_grad_norm"),
+                ):
+                    value = gradients.get(key)
+                    if value is not None and math.isfinite(value):
+                        totals[field + "_sum"] += value
+                        totals[field + "_observations"] += 1
 
         if not self.diagnostics:
             return
