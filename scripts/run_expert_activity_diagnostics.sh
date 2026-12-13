@@ -13,7 +13,7 @@ if ! [[ "$rounds" =~ ^[1-9][0-9]*$ ]]; then
 fi
 interval="${3:-}"
 if [[ -z "$interval" ]]; then
-  if (( rounds <= 10 )); then interval=1; else interval=50; fi
+  if (( rounds <= 50 )); then interval=1; else interval=50; fi
 fi
 if ! [[ "$interval" =~ ^[1-9][0-9]*$ ]]; then
   echo "DIAGNOSTIC_INTERVAL must be a positive integer; got: $interval" >&2
