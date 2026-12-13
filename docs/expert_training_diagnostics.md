@@ -42,6 +42,15 @@ The optional argument selects the visible GPU. The script writes the normal trai
 
 The diagnostic interval controls console summaries only. CSV files are written every global round.
 
+With the configured four MoE blocks, four experts per block, five participating clients, and 1000 rounds, expected row counts are approximately:
+
+- `round_summary.csv`: 1000 rows;
+- `expert_round.csv`: 16,000 rows;
+- `client_expert.csv`: 80,000 rows;
+- `client_layer.csv`: 20,000 rows;
+- `client_round.csv`: 5,000 rows;
+- `client_data_profile.csv`: 100 rows.
+
 ## Output files
 
 ### `run_config.json`
