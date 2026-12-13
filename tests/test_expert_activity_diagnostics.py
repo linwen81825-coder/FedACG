@@ -33,6 +33,24 @@ def make_model(expert_classifier=True):
 
 
 class ExpertActivityCollectorTest(unittest.TestCase):
+    def test_diagnostic_callback_failure_does_not_change_forward(self):
+        module = TopKMoE(
+            embed_dim=8, hidden_dim=16, num_experts=4, top_k=2
+        ).eval()
+        tokens = torch.randn(2, 5, 8)
+        with torch.no_grad():
+            expected_output, expected_aux = module(tokens)
+
+            def broken_callback(*_args):
+                raise RuntimeError("intentional diagnostic failure")
+
+            module._diagnostic_callback = broken_callback
+            actual_output, actual_aux = module(tokens)
+
+        self.assertIsNone(module._diagnostic_callback)
+        self.assertTrue(torch.allclose(actual_output, expected_output))
+        self.assertTrue(torch.allclose(actual_aux, expected_aux))
+
     def test_collects_token_gate_cls_patch_and_gradient_statistics(self):
         model = make_model(expert_classifier=True)
         for module in model.modules():
