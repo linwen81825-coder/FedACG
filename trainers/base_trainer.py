@@ -335,6 +335,7 @@ class Trainer():
                         logger.exception('Failed to close diagnostics during recovery')
                     finally:
                         self.expert_activity_diagnostics = None
+                    self.args.server.expert_activity_log_interval = 0
                     diagnostics_mode = False
             updated_global_state_dict = self.server.aggregate(local_weights, local_deltas,
                                                               selected_client_ids, copy.deepcopy(global_state_dict), current_lr,
@@ -390,6 +391,7 @@ class Trainer():
                         logger.exception('Failed to close diagnostics during recovery')
                     finally:
                         self.expert_activity_diagnostics = None
+                    self.args.server.expert_activity_log_interval = 0
 
             if (self.args.save_freq > 0 and (epoch + 1) % self.args.save_freq == 0) or (epoch + 1 == self.args.trainer.global_rounds):
                 self.save_model(epoch=epoch)
