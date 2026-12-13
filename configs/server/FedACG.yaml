@@ -23,3 +23,13 @@ expert_aggregation: equal
 consensus_temperature: 1.0
 consensus_uniform_mix: 0.5  # minimum client weight = mix / client_count
 consensus_strength: 0.5     # maximum relative reduction of beta
+
+# Historical semantic bias correction (opt-in; equal/active + fixed FedACG).
+expert_semantic_bias: False
+semantic_scope: all       # all expert parameters or head only
+semantic_decay: 0.95      # forgetting factor of historical sufficient statistics
+semantic_ridge: 0.001     # ridge penalty per effective historical round
+semantic_warmup: 10       # informative prior rounds before correction
+semantic_strength: 1.0
+semantic_max_ratio: 0.5   # cap correction relative to raw group aggregate norm
+semantic_log_interval: 25 # first, every N and final round; 0 disables

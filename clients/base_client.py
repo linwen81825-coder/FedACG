@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 from clients.build import CLIENT_REGISTRY
 from models.expert_parameters import switch_expert_parameter_keys
 from clients.expert_activity import ExpertActivity
+from clients.expert_semantics import ExpertSemantics
 from clients.expert_lr import expert_optimizer_params, ExpertLRDiagnostics, validate_expert_lr_options
 
 
@@ -173,6 +174,9 @@ class Client():
                     if self.args.server.get('expert_aggregation', 'equal') == 'active'
                     else None)
         self.active_experts = frozenset()
+        semantics = (ExpertSemantics(self.model)
+                     if self.args.server.get("expert_semantic_bias", False) else None)
+        self.expert_class_mass = {}
 
         for local_epoch in range(self.args.trainer.local_epochs):
             end = time.time()
@@ -183,6 +187,8 @@ class Client():
                 self.model.zero_grad()
                 if activity is not None:
                     activity.begin_batch()
+                if semantics is not None:
+                    semantics.begin_batch(labels)
 
                 with autocast(enabled=self.args.use_amp):
                     losses = self._algorithm(images, labels)
@@ -199,11 +205,13 @@ class Client():
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), 10)
                     # A decrease in AMP scale signals a skipped optimizer step.
                     # Only count routed experts when the local step succeeds.
-                    previous_scale = scaler.get_scale() if activity is not None else None
+                    previous_scale = scaler.get_scale() if (activity is not None or semantics is not None) else None
                     scaler.step(self.optimizer)
                     scaler.update()
                     if activity is not None and scaler.get_scale() >= previous_scale:
                         activity.finish_step()
+                    if semantics is not None and scaler.get_scale() >= previous_scale:
+                        semantics.finish_step()
 
                 except Exception as e:
                     print(e)
@@ -218,6 +226,8 @@ class Client():
 
         if activity is not None:
             self.active_experts = activity.close()
+        if semantics is not None:
+            self.expert_class_mass = semantics.close()
 
         self.model.to('cpu')
         self.global_model.to('cpu')

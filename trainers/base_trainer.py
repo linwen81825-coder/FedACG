@@ -142,7 +142,9 @@ class Trainer():
             client.setup(**setup_inputs)
             # Local Training
             local_model, local_loss_dict = client.local_train(global_epoch=task['global_epoch'])
-            if getattr(self.server, 'active_expert_aggregation', False):
+            if getattr(self.server, 'semantic_bias_enabled', False):
+                result_queue.put((local_model, local_loss_dict, client.active_experts, client.expert_class_mass))
+            elif getattr(self.server, 'active_expert_aggregation', False):
                 result_queue.put((local_model, local_loss_dict, client.active_experts))
             else:
                 result_queue.put((local_model, local_loss_dict))
@@ -189,6 +191,8 @@ class Trainer():
             local_models = []
             active_mode = getattr(self.server, 'active_expert_aggregation', False)
             client_active_experts = []
+            semantic_mode = getattr(self.server, "semantic_bias_enabled", False)
+            client_class_mass = []
 
             # FedACG lookahead momentum
             if self.args.server.get('FedACG'):
@@ -216,6 +220,8 @@ class Trainer():
                     local_state_dict, local_loss_dict = result[:2]
                     if active_mode:
                         client_active_experts.append(result[2])
+                    if semantic_mode:
+                        client_class_mass.append(result[3])
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
@@ -233,6 +239,8 @@ class Trainer():
                     local_state_dict, local_loss_dict = result[:2]
                     if active_mode:
                         client_active_experts.append(result[2])
+                    if semantic_mode:
+                        client_class_mass.append(result[3])
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
@@ -259,6 +267,8 @@ class Trainer():
                     logger.info('Active expert cohorts | min=%d mean=%.2f max=%d clients=%d idle=%d/%d',
                                 min(counts), np.mean(counts), max(counts),
                                 len(selected_client_ids), counts.count(0), len(counts))
+            if semantic_mode:
+                aggregate_kwargs.update(client_class_mass=client_class_mass, round_index=epoch)
             updated_global_state_dict = self.server.aggregate(local_weights, local_deltas,
                                                               selected_client_ids, copy.deepcopy(global_state_dict), current_lr,
                                                               **aggregate_kwargs)

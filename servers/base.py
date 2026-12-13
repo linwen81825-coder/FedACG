@@ -17,6 +17,7 @@ from typing import Callable, Dict, Tuple, Union, List
 from servers.build import SERVER_REGISTRY
 from servers.expert_momentum import ExpertMomentum
 from servers.expert_consensus import ExpertConsensus
+from servers.expert_semantic_bias import ExpertSemanticBias
 from models.expert_parameters import switch_expert_parameter_keys, switch_expert_parameter_groups
 import logging
 
@@ -46,6 +47,14 @@ class ServerM(Server):
         if aggregation not in ('equal', 'consensus', 'active'):
             raise ValueError('expert_aggregation must be equal, consensus or active')
         self.active_expert_aggregation = aggregation == 'active'
+        self.semantic_bias_enabled = bool(args.server.get('expert_semantic_bias', False))
+        self.semantic_bias = None
+        if self.semantic_bias_enabled and (aggregation not in ('equal', 'active') or
+                self.expert_momentum_mode != 'fixed' or not args.server.get('FedACG') or
+                not args.server.momentum > 0):
+            raise ValueError('Semantic bias requires equal/active aggregation and fixed FedACG momentum')
+        if self.semantic_bias_enabled and getattr(args, 'load_model_path', False):
+            raise ValueError('Semantic bias history is not checkpointed; start a fresh run')
         self.expert_groups = {}
         if self.active_expert_aggregation and (
             self.expert_momentum_mode != 'fixed' or
@@ -76,6 +85,8 @@ class ServerM(Server):
                 raise ValueError('expert_fixed_momentum requires FedACG with positive shared momentum')
 
     def set_momentum(self, model):
+        if self.semantic_bias_enabled:
+            self.semantic_bias = ExpertSemanticBias(model, self.args.server, self.args.trainer.global_rounds)
         if self.active_expert_aggregation:
             self.expert_groups = switch_expert_parameter_groups(model)
             logger.info('Active expert FedACG: experts=%d shared_beta=%.4f',
@@ -188,10 +199,20 @@ class ServerM(Server):
         return local_weights
 
     def aggregate(self, local_weights, local_deltas, client_ids, model_dict, current_lr,
-                  client_active_experts=None, previous_model_dict=None):
+                  client_active_experts=None, previous_model_dict=None,
+                  client_class_mass=None, round_index=0):
+        corrections = {}
+        if self.semantic_bias_enabled:
+            if self.active_expert_aggregation and client_active_experts is None:
+                raise ValueError('Active semantic aggregation requires dispatch masks')
+            corrections = self.semantic_bias.corrections(
+                local_deltas, client_class_mass, len(client_ids),
+                masks=client_active_experts if self.active_expert_aggregation else None,
+                round_index=round_index)
         if self.active_expert_aggregation:
-            return self._aggregate_active_experts(local_weights, local_deltas, client_ids,
-                                                  previous_model_dict, client_active_experts)
+            result = self._aggregate_active_experts(local_weights, local_deltas, client_ids,
+                                                   previous_model_dict, client_active_experts)
+            return self._apply_semantic_corrections(result, corrections)
         C = len(client_ids)
         if self.consensus:
             weights = self.expert_momentum.client_weights(local_deltas, self.global_momentum)
@@ -238,6 +259,15 @@ class ServerM(Server):
                 )
             
 
+        return self._apply_semantic_corrections(local_weights, corrections)
+
+    def _apply_semantic_corrections(self, local_weights, corrections):
+        # FedACG model output and momentum innovation must use the same corrected delta.
+        # The previous momentum/lookahead and all other parameters are unchanged.
+        for key, bias in corrections.items():
+            local_weights[key] = local_weights[key] - bias
+            self.global_delta[key] = self.global_delta[key] - bias
+            self.global_momentum[key] = self.global_momentum[key] - bias
         return local_weights
 
 

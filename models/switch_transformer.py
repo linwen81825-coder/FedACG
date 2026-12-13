@@ -120,6 +120,9 @@ class TopKMoE(nn.Module):
             router_logits, k=self.top_k, dim=-1
         )
         topk_gates = F.softmax(topk_logits, dim=-1)
+        observer = getattr(self, "semantic_route_observer", None)
+        if self.training and observer is not None:
+            observer(topk_indices.detach(), topk_gates.detach())
 
         flat_tokens = tokens.reshape(-1, embed_dim)
         flat_indices = topk_indices.reshape(-1, self.top_k)
@@ -340,6 +343,7 @@ class SwitchTransformer(nn.Module):
         self.l2_norm = l2_norm
         self.logit_detach = False
         self.expert_classifier = expert_classifier
+        self.num_classes = num_classes
 
         self.patch_embed = PatchEmbedding(
             patch_size=patch_size,
