@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the original fixed-beta FedACG baseline with observational diagnostics.
-# From the repository root: bash scripts/run_expert_activity_diagnostics.sh [GPU] [ROUNDS]
-# Pass 5 rounds for the initial history-direction probe; default remains 1000.
+# From the repository root: bash scripts/run_expert_activity_diagnostics.sh [GPU] [ROUNDS] [DIAGNOSTIC_INTERVAL]
+# Pass 5 rounds for the initial probe; short runs default to recording every round.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -11,20 +11,28 @@ if ! [[ "$rounds" =~ ^[1-9][0-9]*$ ]]; then
   echo "ROUNDS must be a positive integer; got: $rounds" >&2
   exit 2
 fi
+interval="${3:-}"
+if [[ -z "$interval" ]]; then
+  if (( rounds <= 10 )); then interval=1; else interval=50; fi
+fi
+if ! [[ "$interval" =~ ^[1-9][0-9]*$ ]]; then
+  echo "DIAGNOSTIC_INTERVAL must be a positive integer; got: $interval" >&2
+  exit 2
+fi
 export CUDA_VISIBLE_DEVICES="$gpu"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
 name="FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085"
-if [[ "$rounds" != "1000" ]]; then
-  name="${name}_${rounds}round_probe"
+if [[ "$rounds" != "1000" || "$interval" != "50" ]]; then
+  name="${name}_r${rounds}_diag${interval}"
 fi
 mkdir -p logs
-echo "GPU $CUDA_VISIBLE_DEVICES | rounds=$rounds | $name | logs/$name.log"
+echo "GPU $CUDA_VISIBLE_DEVICES | rounds=$rounds | diagnostic_interval=$interval | $name | logs/$name.log"
 
 python -u federated_train.py \
   server=FedACG client=ACG server.momentum=0.85 \
   server.expert_aggregation=equal server.expert_momentum_mode=fixed \
-  server.expert_activity_log_interval=50 \
+  server.expert_activity_log_interval="$interval" \
   dataset=cifar10 dataset.path=/home/lw/Project/dataset dataset.download=False \
   model=switch_transformer model.expert_classifier=True model.expert_attention_output=False \
   model.moe_output_scale=1.0 ablation.train=all exp_name="$name" \
