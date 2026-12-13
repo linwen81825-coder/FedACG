@@ -161,6 +161,14 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
                 }
                 for _ in range(2)
             ]
+            previous_model_state = {
+                key: torch.zeros_like(value)
+                for key, value in self.model.state_dict().items()
+            }
+            updated_model_state = {
+                key: value.clone()
+                for key, value in self.server.global_delta.items()
+            }
             diagnostics.record_round(
                 round_index=1,
                 client_ids=[7, 3],
@@ -172,6 +180,8 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
                 server=self.server,
                 current_lr=0.01,
                 round_seconds=12.5,
+                previous_model_state=previous_model_state,
+                updated_model_state=updated_model_state,
                 test_accuracy=55.5,
             )
             diagnostics.close()
@@ -197,7 +207,10 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
         expert1_row = next(row for row in expert_rows if row["expert_name"] == expert1)
         self.assertAlmostEqual(float(expert1_row["pairwise_conflict_rate"]), 1.0, places=6)
         self.assertAlmostEqual(float(expert1_row["token_count"]), 10.0, places=6)
+        expert0_row = next(row for row in expert_rows if row["expert_name"] == expert0)
+        self.assertGreater(float(expert0_row["server_step_norm"]), 0.0)
         self.assertEqual(round_rows[0]["test_accuracy"], "55.5")
+        self.assertGreater(float(round_rows[0]["expert_server_step_norm"]), 0.0)
         self.assertEqual(round_rows[0]["participating_clients"], "2")
 
     def test_run_metadata_preserves_five_clients_per_round(self):
