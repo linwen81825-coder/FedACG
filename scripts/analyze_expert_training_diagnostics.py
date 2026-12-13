@@ -104,6 +104,7 @@ def main():
     required = [
         "run_config.json", "client_data_profile.csv", "round_summary.csv",
         "expert_round.csv", "client_expert.csv", "client_layer.csv",
+        "client_round.csv",
     ]
     missing = [name for name in required if not (root / name).exists()]
     if missing:
@@ -115,6 +116,7 @@ def main():
     expert_rows = read_csv(root / "expert_round.csv")
     client_expert_rows = read_csv(root / "client_expert.csv")
     layer_rows = read_csv(root / "client_layer.csv")
+    client_round_rows = read_csv(root / "client_round.csv")
 
     by_expert = defaultdict(list)
     by_layer = defaultdict(list)
@@ -247,6 +249,31 @@ def main():
                 })
     write_csv(root / "client_heterogeneity.csv", heterogeneity_fields, heterogeneity_rows)
 
+    client_summary_fields = [
+        "client_id", "rounds", "sample_count", "label_entropy",
+        "normalized_label_entropy", "max_class_fraction",
+        "mean_local_loss", "std_local_loss",
+    ]
+    client_rows_by_id = defaultdict(list)
+    for row in client_round_rows:
+        client_rows_by_id[int(row["client_id"])].append(row)
+    client_summary = []
+    for client_id, rows in sorted(client_rows_by_id.items()):
+        losses = [number(row.get("local_loss")) for row in rows]
+        client_summary.append({
+            "client_id": client_id,
+            "rounds": len(rows),
+            "sample_count": rows[0].get("sample_count", ""),
+            "label_entropy": rows[0].get("label_entropy", ""),
+            "normalized_label_entropy": rows[0].get(
+                "normalized_label_entropy", ""
+            ),
+            "max_class_fraction": rows[0].get("max_class_fraction", ""),
+            "mean_local_loss": fmt(mean(losses)),
+            "std_local_loss": fmt(std(losses)),
+        })
+    write_csv(root / "client_summary.csv", client_summary_fields, client_summary)
+
     participation = metadata.get("participation_rate")
     effective_clients = metadata.get("effective_clients_per_round")
     accuracies = [number(row.get("test_accuracy")) for row in round_rows]
@@ -272,6 +299,7 @@ def main():
         f"- Effective clients per round: {effective_clients}",
         f"- Rounds recorded: {len(round_rows)}",
         f"- Client-expert records: {len(client_expert_rows)}",
+        f"- Client-round records: {len(client_round_rows)}",
         "",
         "## Global training",
         f"- Best recorded test accuracy: {max(valid_accuracies):.4f}" if valid_accuracies else "- Test accuracy: unavailable",
@@ -286,6 +314,7 @@ def main():
         "- `expert_summary.csv`: per-expert exposure, gradients, updates, momentum and client conflict.",
         "- `layer_summary.csv`: router entropy, load/importance imbalance, router gradients and updates.",
         "- `client_heterogeneity.csv`: descriptive association between client label heterogeneity and per-client expert behavior.",
+        "- `client_summary.csv`: per-client local-loss statistics and static label-profile summaries.",
         "",
         "Correlations are descriptive and should not be interpreted causally. Inspect per-round traces and repeat key findings across random seeds before selecting an algorithmic intervention.",
     ]
