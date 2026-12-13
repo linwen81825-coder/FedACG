@@ -130,7 +130,8 @@ def main():
         "mean_active_client_fraction", "mean_cls_exposure",
         "mean_patch_exposure", "mean_gate_mass",
         "mean_grad_norm", "mean_ffn_grad_norm", "mean_head_grad_norm",
-        "mean_aggregated_innovation_norm", "mean_momentum_norm",
+        "mean_aggregated_innovation_norm", "mean_server_step_norm",
+        "mean_server_step_momentum_cosine", "mean_momentum_norm",
         "mean_momentum_update_cosine", "negative_momentum_cosine_fraction",
         "mean_momentum_projection_ratio", "mean_momentum_update_norm_ratio",
         "mean_pairwise_cosine", "mean_pairwise_conflict_rate",
@@ -155,7 +156,11 @@ def main():
             "mean_grad_norm": fmt(mean(vals("mean_grad_norm"))),
             "mean_ffn_grad_norm": fmt(mean(vals("mean_ffn_grad_norm"))),
             "mean_head_grad_norm": fmt(mean(vals("mean_head_grad_norm"))),
-            "mean_global_update_norm": fmt(mean(vals("aggregated_innovation_norm"))),
+            "mean_aggregated_innovation_norm": fmt(mean(vals("aggregated_innovation_norm"))),
+            "mean_server_step_norm": fmt(mean(vals("server_step_norm"))),
+            "mean_server_step_momentum_cosine": fmt(
+                mean(vals("server_step_momentum_cosine"))
+            ),
             "mean_momentum_norm": fmt(mean(vals("momentum_norm"))),
             "mean_momentum_update_cosine": fmt(mean(cosines)),
             "negative_momentum_cosine_fraction": fmt(
@@ -288,6 +293,13 @@ def main():
         number(row.get("pairwise_conflict_rate")) for row in expert_rows
     ]
     valid_conflicts = [value for value in all_conflicts if value is not None]
+    expert_step_ratios = [
+        number(row.get("expert_to_shared_server_step_ratio"))
+        for row in round_rows
+    ]
+    valid_step_ratios = [
+        value for value in expert_step_ratios if value is not None
+    ]
 
     report_lines = [
         "# Expert Training Diagnostics Report",
@@ -309,6 +321,7 @@ def main():
         f"- Valid expert momentum/update cosine observations: {len(valid_expert_cosines)}",
         f"- Negative cosine fraction: {sum(v < 0 for v in valid_expert_cosines) / len(valid_expert_cosines):.4f}" if valid_expert_cosines else "- Negative cosine fraction: unavailable",
         f"- Mean expert pairwise client conflict rate: {mean(valid_conflicts):.4f}" if valid_conflicts else "- Pairwise conflict rate: unavailable",
+        f"- Mean expert/shared actual server-step norm ratio: {mean(valid_step_ratios):.4f}" if valid_step_ratios else "- Expert/shared server-step ratio: unavailable",
         "",
         "## Generated summaries",
         "- `expert_summary.csv`: per-expert exposure, gradients, updates, momentum and client conflict.",
