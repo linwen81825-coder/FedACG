@@ -22,6 +22,7 @@ from clients.build import CLIENT_REGISTRY
 from models.expert_parameters import switch_expert_parameter_keys
 from clients.expert_activity import ExpertActivity
 from clients.expert_semantics import ExpertSemantics
+from clients.expert_unmix_head_probe import ExpertUnmixHeadProbe, PROBE_KEY
 from clients.expert_lr import expert_optimizer_params, ExpertLRDiagnostics, validate_expert_lr_options
 
 
@@ -175,8 +176,21 @@ class Client():
                     else None)
         self.active_experts = frozenset()
         semantics = (ExpertSemantics(self.model)
-                     if self.args.server.get("expert_semantic_bias", False) else None)
+                     if (self.args.server.get("expert_semantic_bias", False)
+                         or self.args.server.get("expert_semantic_unmix", False)) else None)
         self.expert_class_mass = {}
+        # Optional true class CE descent directions, at the broadcast model,
+        # from a sampled first local batch. Only expert heads are probed.
+        probe = None
+        probe_round = int(self.args.server.get('unmix_log_interval', 50))
+        if (self.args.server.get('expert_semantic_unmix', False)
+                and self.args.server.get('unmix_head_probe', True) and probe_round > 0
+                and (global_epoch == 0 or (global_epoch + 1) % probe_round == 0
+                     or global_epoch + 1 == self.args.trainer.global_rounds)):
+            probe = ExpertUnmixHeadProbe(self.model)
+        self._unmix_capture_logits = False
+        self._unmix_probe_logits = None
+        head_probe_data = None
 
         for local_epoch in range(self.args.trainer.local_epochs):
             end = time.time()
@@ -190,12 +204,24 @@ class Client():
                 if semantics is not None:
                     semantics.begin_batch(labels)
 
+                sample_probe = probe is not None and local_epoch == 0 and i == 0
+                self._unmix_capture_logits = sample_probe
                 with autocast(enabled=self.args.use_amp):
                     losses = self._algorithm(images, labels)
                     # for loss_key in losses:
                     #     if loss_key not in self.weights.keys():
                     #         self.weights[loss_key] = 0
                     loss = sum([self.weights[loss_key]*losses[loss_key] for loss_key in losses])
+
+                sampled_head = None
+                if sample_probe:
+                    try:
+                        sampled_head = probe.measure(self._unmix_probe_logits, labels, scaler)
+                    except (RuntimeError, ValueError) as exc:
+                        logger.warning("SemanticUnmix head probe unavailable: %s", exc)
+                    finally:
+                        self._unmix_capture_logits = False
+                        self._unmix_probe_logits = None
 
                 try:
                     scaler.scale(loss).backward()
@@ -205,13 +231,15 @@ class Client():
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), 10)
                     # A decrease in AMP scale signals a skipped optimizer step.
                     # Only count routed experts when the local step succeeds.
-                    previous_scale = scaler.get_scale() if (activity is not None or semantics is not None) else None
+                    previous_scale = scaler.get_scale() if (activity is not None or semantics is not None or sampled_head is not None) else None
                     scaler.step(self.optimizer)
                     scaler.update()
                     if activity is not None and scaler.get_scale() >= previous_scale:
                         activity.finish_step()
                     if semantics is not None and scaler.get_scale() >= previous_scale:
                         semantics.finish_step()
+                    if sampled_head is not None and scaler.get_scale() >= previous_scale:
+                        head_probe_data = sampled_head
 
                 except Exception as e:
                     print(e)
@@ -228,6 +256,8 @@ class Client():
             self.active_experts = activity.close()
         if semantics is not None:
             self.expert_class_mass = semantics.close()
+            if head_probe_data is not None:
+                self.expert_class_mass[PROBE_KEY] = head_probe_data
 
         self.model.to('cpu')
         self.global_model.to('cpu')
@@ -254,6 +284,8 @@ class Client():
         losses = defaultdict(float)
 
         results = self.model(images)
+        if getattr(self, "_unmix_capture_logits", False):
+            self._unmix_probe_logits = results["logit"]
         cls_loss = self.criterion(results["logit"], labels)
         losses["cls"] = cls_loss
 
