@@ -44,7 +44,7 @@ class ExpertActivityDiagnostics:
         "gate_mass", "mean_selected_gate", "mean_router_probability",
         "active_clients", "participating_clients", "active_client_fraction",
         "mean_grad_norm", "mean_ffn_grad_norm", "mean_head_grad_norm",
-        "global_update_norm", "momentum_norm", "momentum_beta",
+        "aggregated_innovation_norm", "momentum_norm", "momentum_beta",
         "momentum_update_cosine", "momentum_projection_ratio",
         "momentum_update_norm_ratio",
         "mean_client_update_norm", "std_client_update_norm",
@@ -67,8 +67,8 @@ class ExpertActivityDiagnostics:
     ROUND_FIELDS = (
         "round", "participating_clients", "learning_rate",
         "mean_local_loss", "std_local_loss", "min_local_loss", "max_local_loss",
-        "test_accuracy", "expert_delta_norm", "shared_delta_norm",
-        "expert_to_shared_delta_ratio", "mean_expert_momentum_cosine",
+        "test_accuracy", "expert_innovation_norm", "shared_innovation_norm",
+        "expert_to_shared_innovation_ratio", "mean_expert_momentum_cosine",
         "mean_expert_pairwise_conflict_rate", "round_seconds",
     )
 
@@ -502,7 +502,7 @@ class ExpertActivityDiagnostics:
                     sum(client_head_gradient_norms) / count
                     if client_head_gradient_norms else 0.0
                 ),
-                "global_update_norm": momentum_metrics["update_norm"],
+                "aggregated_innovation_norm": momentum_metrics["update_norm"],
                 "momentum_norm": momentum_metrics["momentum_norm"],
                 "momentum_beta": beta,
                 "momentum_update_cosine": (
@@ -638,9 +638,9 @@ class ExpertActivityDiagnostics:
             "min_local_loss": loss_min,
             "max_local_loss": loss_max,
             "test_accuracy": "" if test_accuracy is None else float(test_accuracy),
-            "expert_delta_norm": expert_delta_norm,
-            "shared_delta_norm": shared_delta_norm,
-            "expert_to_shared_delta_ratio": (
+            "expert_innovation_norm": expert_delta_norm,
+            "shared_innovation_norm": shared_delta_norm,
+            "expert_to_shared_innovation_ratio": (
                 expert_delta_norm / (shared_delta_norm + self.EPS)
             ),
             "mean_expert_momentum_cosine": (
