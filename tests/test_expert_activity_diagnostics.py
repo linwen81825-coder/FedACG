@@ -201,6 +201,10 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
 
         self.assertEqual(len(client_rows), 2 * len(self.groups))
         self.assertEqual(len(expert_rows), len(self.groups))
+        self.assertEqual(
+            len(ExpertActivityDiagnostics.EXPERT_ROUND_FIELDS),
+            len(set(ExpertActivityDiagnostics.EXPERT_ROUND_FIELDS)),
+        )
         self.assertEqual(len(layer_rows), 2)
         self.assertEqual(len(client_round_rows), 2)
         self.assertEqual(len(round_rows), 1)
@@ -210,6 +214,14 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
         self.assertAlmostEqual(float(expert1_row["token_count"]), 10.0, places=6)
         expert0_row = next(row for row in expert_rows if row["expert_name"] == expert0)
         self.assertGreater(float(expert0_row["server_step_norm"]), 0.0)
+        self.assertEqual(int(expert0_row["consecutive_inactive_rounds"]), 0)
+        inactive_name = next(
+            name for name in names if name not in {expert0, expert1}
+        )
+        inactive_row = next(
+            row for row in expert_rows if row["expert_name"] == inactive_name
+        )
+        self.assertEqual(int(inactive_row["consecutive_inactive_rounds"]), 1)
         self.assertEqual(round_rows[0]["test_accuracy"], "55.5")
         self.assertGreater(float(round_rows[0]["expert_server_step_norm"]), 0.0)
         self.assertEqual(round_rows[0]["participating_clients"], "2")
@@ -229,6 +241,7 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
                 client_split_ids={0: [0, 1, 2], 1: [3, 4, 5]},
                 num_clients=100,
                 participation_rate=0.05,
+                subset_classes=[0, 1],
             )
             # Trainer is pickled into spawn workers; diagnostics must retain
             # no live CSV handles after writing the one-time profile.
@@ -248,6 +261,11 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
         self.assertEqual(metadata["effective_clients_per_round"], 5)
         self.assertEqual(len(profiles), 2)
         self.assertEqual(int(profiles[0]["sample_count"]), 3)
+        self.assertAlmostEqual(
+            float(profiles[0]["normalized_label_entropy"]),
+            0.9182958340544896,
+            places=6,
+        )
 
 
 if __name__ == "__main__":
