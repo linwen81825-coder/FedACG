@@ -316,6 +316,7 @@ class ExpertActivity:
                     self._as_float(router_grad) / self.successful_steps
                     if self.successful_steps and router_grad is not None else 0.0
                 ),
+                "successful_optimizer_steps": self.successful_steps,
             }
 
         self.token_counts = {
