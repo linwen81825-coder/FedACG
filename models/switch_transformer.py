@@ -86,6 +86,8 @@ class TopKMoE(nn.Module):
         self.num_experts = num_experts
         self.top_k = top_k
         self.router = nn.Linear(embed_dim, num_experts)
+        # None in ordinary training; set temporarily by ExpertActivity.
+        self._diagnostic_callback = None
 
         if projection_only:
             self.experts = nn.ModuleList([
@@ -120,6 +122,13 @@ class TopKMoE(nn.Module):
             router_logits, k=self.top_k, dim=-1
         )
         topk_gates = F.softmax(topk_logits, dim=-1)
+
+        # Optional observational callback used only by the diagnostics collector.
+        # It receives detached routing tensors and cannot affect the forward graph.
+        if self._diagnostic_callback is not None:
+            self._diagnostic_callback(
+                topk_indices.detach(), topk_gates.detach(), router_probs.detach()
+            )
 
         flat_tokens = tokens.reshape(-1, embed_dim)
         flat_indices = topk_indices.reshape(-1, self.top_k)
