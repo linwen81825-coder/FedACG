@@ -184,9 +184,15 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
                 key: torch.zeros_like(value)
                 for key, value in self.model.state_dict().items()
             }
+            # FedACG's actual global displacement is the pre-round lookahead
+            # correction plus the mean client innovation.
             updated_model_state = {
-                key: value.clone()
-                for key, value in self.server.global_delta.items()
+                key: (
+                    previous_model_state[key]
+                    + 0.85 * self.server.global_momentum[key]
+                    + self.server.global_delta[key]
+                )
+                for key in self.server.global_delta
             }
             diagnostics.record_round(
                 round_index=1,
@@ -232,6 +238,26 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
         self.assertAlmostEqual(float(expert1_row["token_count"]), 10.0, places=6)
         expert0_row = next(row for row in expert_rows if row["expert_name"] == expert0)
         self.assertGreater(float(expert0_row["server_step_norm"]), 0.0)
+        self.assertAlmostEqual(
+            float(expert0_row["momentum_correction_perpendicular_fraction"]),
+            0.0,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            float(expert0_row["momentum_correction_parallel_fraction"]),
+            1.0,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            float(expert0_row["history_consensus_step_cosine"]),
+            1.0,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            float(expert0_row["history_consensus_step_relative_difference"]),
+            0.0,
+            places=6,
+        )
         self.assertEqual(int(expert0_row["consecutive_inactive_rounds"]), 0)
         inactive_name = next(
             name for name in names if name not in {expert0, expert1}
@@ -243,6 +269,44 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
         self.assertEqual(round_rows[0]["test_accuracy"], "55.5")
         self.assertGreater(float(round_rows[0]["expert_server_step_norm"]), 0.0)
         self.assertEqual(round_rows[0]["participating_clients"], "2")
+
+    def test_momentum_direction_decomposition_detects_orthogonal_history(self):
+        update = torch.tensor([1.0, 0.0])
+        parallel_history = torch.tensor([3.0, 0.0])
+        parallel = ExpertActivityDiagnostics._momentum_direction_metrics(
+            parallel_history, update, 0.5, update + 0.5 * parallel_history
+        )
+        self.assertAlmostEqual(
+            parallel["momentum_correction_perpendicular_fraction"], 0.0, places=6
+        )
+        self.assertAlmostEqual(
+            parallel["momentum_correction_parallel_fraction"], 1.0, places=6
+        )
+        self.assertAlmostEqual(
+            parallel["history_consensus_step_cosine"], 1.0, places=6
+        )
+        self.assertAlmostEqual(
+            parallel["history_consensus_step_relative_difference"], 0.0, places=6
+        )
+
+        orthogonal_history = torch.tensor([0.0, 4.0])
+        orthogonal = ExpertActivityDiagnostics._momentum_direction_metrics(
+            orthogonal_history, update, 0.5, update + 0.5 * orthogonal_history
+        )
+        self.assertAlmostEqual(
+            orthogonal["momentum_correction_parallel_fraction"], 0.0, places=6
+        )
+        self.assertAlmostEqual(
+            orthogonal["momentum_correction_perpendicular_fraction"], 1.0, places=6
+        )
+        self.assertAlmostEqual(
+            orthogonal["momentum_correction_perpendicular_norm"], 2.0, places=6
+        )
+        self.assertAlmostEqual(
+            orthogonal["history_consensus_step_cosine"],
+            1.0 / (2.0 ** 0.5),
+            places=6,
+        )
 
     def test_run_metadata_preserves_five_clients_per_round(self):
         class TinyDataset:
