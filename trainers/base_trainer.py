@@ -196,7 +196,6 @@ class Trainer():
                     local_model,
                     local_loss_dict,
                     client.expert_activity_stats,
-                    client.expert_token_counts,
                 ))
             elif active_mode:
                 result_queue.put((
@@ -251,7 +250,6 @@ class Trainer():
             active_mode = getattr(self.server, 'active_expert_aggregation', False)
             diagnostics_mode = self.expert_activity_diagnostics is not None
             client_active_experts = []
-            client_expert_token_counts = []
             diagnostic_client_ids = []
             diagnostic_client_expert_stats = []
             diagnostic_client_layer_stats = []
@@ -270,7 +268,6 @@ class Trainer():
                         local_state_dict,
                         local_loss_dict,
                         activity_stats,
-                        token_counts,
                     ) = result
                     client_id = int(client_id)
                     diagnostic_client_ids.append(client_id)
@@ -282,7 +279,6 @@ class Trainer():
                         activity_stats.get("layers", {})
                     )
                     diagnostic_client_loss_by_id[client_id] = local_loss_dict
-                    client_expert_token_counts.append(token_counts or {})
                 elif active_mode:
                     local_state_dict, local_loss_dict = result[:2]
                     client_active_experts.append(result[2])
@@ -352,6 +348,8 @@ class Trainer():
                 preserve_frozen_state(updated_global_state_dict, prev_model_weight,
                                       self.server, self.frozen_ablation_keys)
             self.model.load_state_dict(updated_global_state_dict)
+            # Exclude evaluation time from the measured federated training round.
+            round_seconds = time.time() - round_started
 
             local_datasets = [DatasetSplit(self.datasets['train'], idxs=self.local_dataset_split_ids[client_id]) for client_id in selected_client_ids]
 
@@ -378,7 +376,7 @@ class Trainer():
                     previous_model_state=prev_model_weight,
                     updated_model_state=updated_global_state_dict,
                     current_lr=current_lr,
-                    round_seconds=time.time() - round_started,
+                    round_seconds=round_seconds,
                     test_accuracy=test_accuracy,
                 )
 
