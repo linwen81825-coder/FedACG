@@ -134,8 +134,11 @@ def main():
         "mean_server_step_momentum_cosine", "mean_momentum_norm",
         "mean_momentum_update_cosine", "negative_momentum_cosine_fraction",
         "mean_momentum_projection_ratio", "mean_momentum_update_norm_ratio",
+        "mean_momentum_correction_parallel_norm",
+        "mean_momentum_correction_perpendicular_norm",
         "mean_momentum_correction_parallel_fraction",
         "mean_momentum_correction_perpendicular_fraction",
+        "mean_consensus_replacement_step_norm",
         "mean_momentum_correction_perpendicular_update_ratio",
         "mean_history_consensus_step_cosine",
         "mean_history_consensus_step_relative_difference",
@@ -178,6 +181,12 @@ def main():
             ),
             "mean_momentum_projection_ratio": fmt(mean(vals("momentum_projection_ratio"))),
             "mean_momentum_update_norm_ratio": fmt(mean(vals("momentum_update_norm_ratio"))),
+            "mean_momentum_correction_parallel_norm": fmt(
+                mean(vals("momentum_correction_parallel_norm"))
+            ),
+            "mean_momentum_correction_perpendicular_norm": fmt(
+                mean(vals("momentum_correction_perpendicular_norm"))
+            ),
             "mean_momentum_correction_parallel_fraction": fmt(
                 mean(vals("momentum_correction_parallel_fraction"))
             ),
@@ -186,6 +195,9 @@ def main():
             ),
             "mean_momentum_correction_perpendicular_update_ratio": fmt(
                 mean(vals("momentum_correction_perpendicular_update_ratio"))
+            ),
+            "mean_consensus_replacement_step_norm": fmt(
+                mean(vals("consensus_replacement_step_norm"))
             ),
             "mean_history_consensus_step_cosine": fmt(
                 mean(vals("history_consensus_step_cosine"))
