@@ -304,6 +304,12 @@ class ExpertActivity:
                     totals["router_grad_norm_sum"],
                     totals["router_grad_observations"],
                 ),
+                "router_grad_observations": int(
+                    totals["router_grad_observations"]
+                ),
+                "router_probability_mass": list(
+                    totals["router_probability_mass"]
+                ),
                 "dispatch_counts": list(totals["dispatch_counts"]),
             }
 
@@ -351,13 +357,22 @@ class ExpertActivity:
                     totals["ffn_grad_norm_sum"],
                     totals["ffn_grad_norm_observations"],
                 ),
+                "ffn_grad_observations": int(
+                    totals["ffn_grad_norm_observations"]
+                ),
                 "head_grad_norm_mean": self._mean(
                     totals["head_grad_norm_sum"],
                     totals["head_grad_norm_observations"],
                 ),
+                "head_grad_observations": int(
+                    totals["head_grad_norm_observations"]
+                ),
                 "total_grad_norm_mean": self._mean(
                     totals["total_grad_norm_sum"],
                     totals["total_grad_norm_observations"],
+                ),
+                "total_grad_observations": int(
+                    totals["total_grad_norm_observations"]
                 ),
             }
 
