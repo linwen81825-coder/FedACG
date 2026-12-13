@@ -320,7 +320,11 @@ class Trainer():
                                 min(counts), np.mean(counts), max(counts),
                                 len(selected_client_ids), counts.count(0), len(counts))
             momentum_before = None
-            if diagnostics_mode:
+            should_record_diagnostics = (
+                diagnostics_mode
+                and self.expert_activity_diagnostics.should_record_round(epoch + 1)
+            )
+            if should_record_diagnostics:
                 try:
                     momentum_before = self.expert_activity_diagnostics.snapshot_momentum(
                         self.server
