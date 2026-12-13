@@ -20,6 +20,10 @@ class ExpertActivity:
         self.model = model
         self.layers = {}
         self.experts = dict(named_switch_experts(model))
+        self.trainable_experts = {
+            name: expert for name, expert in self.experts.items()
+            if any(parameter.requires_grad for parameter in expert.parameters())
+        }
         self.expert_to_layer = {}
 
         for module_name, module in model.named_modules():
@@ -223,7 +227,8 @@ class ExpertActivity:
 
         self.active = {
             name for name, values in self.total_expert.items()
-            if self._as_float(values["token_count"]) > 0
+            if name in self.trainable_experts
+            and self._as_float(values["token_count"]) > 0
         }
 
         layer_token_positions = {
