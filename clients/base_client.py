@@ -170,12 +170,22 @@ class Client():
             print(self.weights)
 
         active_aggregation = self.args.server.get('expert_aggregation', 'equal') == 'active'
-        activity_diagnostics = int(self.args.server.get('expert_activity_log_interval', 0)) > 0
+        diagnostic_interval = int(self.args.server.get('expert_activity_log_interval', 0))
+        activity_diagnostics = diagnostic_interval > 0
+        diagnostic_round = global_epoch + 1
+        collect_round_diagnostics = activity_diagnostics and (
+            diagnostic_round == 1
+            or diagnostic_round % diagnostic_interval == 0
+            or diagnostic_round == self.args.trainer.global_rounds
+        )
         activity = None
         if active_aggregation or activity_diagnostics:
             try:
+                # On unsampled rounds, retain only dispatch counts so the
+                # server can keep exact inactivity counters without computing
+                # per-batch gate, entropy, and gradient diagnostics.
                 activity = ExpertActivity(
-                    self.model, collect_diagnostics=activity_diagnostics
+                    self.model, collect_diagnostics=collect_round_diagnostics
                 )
             except Exception:
                 if active_aggregation:
@@ -187,7 +197,7 @@ class Client():
                     "[C%d] Disabling failed observational expert diagnostics",
                     self.client_index,
                 )
-        collect_activity_gradients = activity_diagnostics and activity is not None
+        collect_activity_gradients = collect_round_diagnostics and activity is not None
         activity_gradient_error_logged = False
 
         self.active_experts = frozenset()
