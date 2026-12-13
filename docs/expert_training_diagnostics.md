@@ -38,7 +38,7 @@ bash scripts/run_expert_activity_diagnostics.sh 0 5
 
 The first argument selects the visible GPU; the second sets the number of rounds. Use 5 rounds for the initial history-direction probe. Omitting the second argument preserves the original 1000-round run. The script writes the normal training log under `logs/`. Diagnostic outputs are saved under:
 
-`checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085/diagnostics/`
+`checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085_5round_probe/diagnostics/` for the five-round probe; the default 1000-round run omits the `_5round_probe` suffix.
 
 The diagnostic interval controls console summaries only. CSV files are written every global round.
 
@@ -93,7 +93,7 @@ After training:
 
 ```bash
 python scripts/analyze_expert_training_diagnostics.py \
-  checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085/diagnostics
+  checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085_5round_probe/diagnostics
 ```
 
 The analysis creates:
