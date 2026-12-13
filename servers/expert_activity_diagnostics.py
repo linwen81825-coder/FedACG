@@ -35,7 +35,7 @@ class ExpertActivityDiagnostics:
     ROUTER_ROUND_FIELDS = (
         "round", "moe_layer", "token_positions", "router_entropy",
         "normalized_router_entropy", "router_load_cv", "router_importance_cv",
-        "router_grad_norm_mean",
+        "router_grad_norm_mean", "router_grad_observations",
     )
     EXPERT_ROUND_FIELDS = (
         "round", "moe_layer", "expert_id", "expert_name",
@@ -77,6 +77,7 @@ class ExpertActivityDiagnostics:
         "round", "client_id", "moe_layer", "token_positions",
         "router_entropy", "normalized_router_entropy", "router_load_cv",
         "router_importance_cv", "router_grad_norm_mean",
+        "router_grad_observations",
     )
     CLIENT_PROFILE_FIELDS = (
         "client_id", "sample_count", "num_classes_present", "label_entropy",
@@ -449,7 +450,8 @@ class ExpertActivityDiagnostics:
             "token_positions": 0,
             "entropy_sum": 0.0,
             "normalized_entropy_sum": 0.0,
-            "router_grad_norms": [],
+            "router_grad_norm_sum": 0.0,
+            "router_grad_observations": 0,
             "dispatch_counts": None,
             "router_probability_mass": None,
         })
@@ -465,8 +467,14 @@ class ExpertActivityDiagnostics:
                         float(stats["normalized_router_entropy"]) * positions
                     )
                 grad_norm = stats.get("router_grad_norm_mean")
-                if grad_norm is not None:
-                    target["router_grad_norms"].append(float(grad_norm))
+                grad_observations = int(
+                    stats.get("router_grad_observations", 0)
+                )
+                if grad_norm is not None and grad_observations > 0:
+                    target["router_grad_norm_sum"] += (
+                        float(grad_norm) * grad_observations
+                    )
+                    target["router_grad_observations"] += grad_observations
                 for field in ("dispatch_counts", "router_probability_mass"):
                     values = stats.get(field)
                     if values is not None:
@@ -497,9 +505,12 @@ class ExpertActivityDiagnostics:
                 ),
                 "router_load_cv": self._cv(dispatch),
                 "router_importance_cv": self._cv(probabilities),
-                "router_grad_norm_mean": self._mean(
-                    stats["router_grad_norms"]
+                "router_grad_norm_mean": (
+                    stats["router_grad_norm_sum"]
+                    / stats["router_grad_observations"]
+                    if stats["router_grad_observations"] else None
                 ),
+                "router_grad_observations": stats["router_grad_observations"],
             })
         return rows
 
@@ -600,6 +611,9 @@ class ExpertActivityDiagnostics:
                         ),
                         "router_grad_norm_mean": stats.get(
                             "router_grad_norm_mean"
+                        ),
+                        "router_grad_observations": int(
+                            stats.get("router_grad_observations", 0)
                         ),
                     })
 
