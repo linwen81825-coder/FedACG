@@ -517,7 +517,7 @@ class ExpertActivityDiagnostics:
                 ),
             })
 
-            for layer_name, keys in self.router_groups.items():
+        for layer_name, keys in self.router_groups.items():
             momentum = momentum_before["routers"][layer_name]
             global_update = self._flatten_state(server.global_delta, keys)
             beta = float(server._momentum_coefficient(sorted(keys)[0]))
