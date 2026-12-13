@@ -39,6 +39,8 @@ class ExpertActivityDiagnostics:
     EXPERT_ROUND_FIELDS = (
         "round", "moe_layer", "expert_id", "expert_name",
         "token_count", "layer_token_total", "token_exposure_ratio",
+        "active_clients", "participating_clients", "active_client_fraction",
+        "consecutive_inactive_rounds",
         "cls_token_count", "patch_token_count",
         "cls_exposure_ratio", "patch_exposure_ratio",
         "gate_mass", "mean_selected_gate", "mean_router_probability",
@@ -107,6 +109,7 @@ class ExpertActivityDiagnostics:
         self._files = {}
         self._round_count = 0
         self.client_profiles = {}
+        self.inactive_rounds = {name: 0 for name in self.expert_groups}
 
     @staticmethod
     def _flatten_state(state_dict, keys):
@@ -477,6 +480,10 @@ class ExpertActivityDiagnostics:
                 })
 
             layer_total = layer_token_totals.get(layer_name, 0)
+            if total_tokens == 0:
+                self.inactive_rounds[expert_name] += 1
+            else:
+                self.inactive_rounds[expert_name] = 0
             expert_round_rows.append({
                 "round": int(round_index),
                 "moe_layer": layer_name,
@@ -515,6 +522,7 @@ class ExpertActivityDiagnostics:
                 "active_clients": active_clients,
                 "participating_clients": count,
                 "active_client_fraction": active_clients / count,
+                "consecutive_inactive_rounds": self.inactive_rounds[expert_name],
                 "mean_grad_norm": (
                     sum(client_gradient_norms) / count if client_gradient_norms else 0.0
                 ),
