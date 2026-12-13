@@ -142,7 +142,7 @@ class Trainer():
             client.setup(**setup_inputs)
             # Local Training
             local_model, local_loss_dict = client.local_train(global_epoch=task['global_epoch'])
-            if getattr(self.server, 'semantic_bias_enabled', False):
+            if getattr(self.server, 'semantic_metadata_enabled', False):
                 result_queue.put((local_model, local_loss_dict, client.active_experts, client.expert_class_mass))
             elif getattr(self.server, 'active_expert_aggregation', False):
                 result_queue.put((local_model, local_loss_dict, client.active_experts))
@@ -191,7 +191,7 @@ class Trainer():
             local_models = []
             active_mode = getattr(self.server, 'active_expert_aggregation', False)
             client_active_experts = []
-            semantic_mode = getattr(self.server, "semantic_bias_enabled", False)
+            semantic_mode = getattr(self.server, "semantic_metadata_enabled", False)
             client_class_mass = []
 
             # FedACG lookahead momentum
