@@ -5,8 +5,6 @@ parameter gradients. Routing, loss computation, optimizer steps and aggregation
 are unchanged. Per-batch observations are committed only after a successful
 optimizer step (including AMP overflow handling).
 """
-from collections import defaultdict
-
 import torch
 
 from models.expert_parameters import named_switch_experts
@@ -17,7 +15,6 @@ class ExpertActivity:
     """Collect routing and gradient statistics for one client's local training."""
 
     def __init__(self, model):
-        self.model = model
         self.layers = {}
         self.experts = dict(named_switch_experts(model))
         self.trainable_experts = {
@@ -147,7 +144,7 @@ class ExpertActivity:
             return torch.zeros((), device=device, dtype=torch.float32)
         return squared_norm.sqrt()
 
-    def record_gradients(self, model):
+    def record_gradients(self):
         """Record pre-clipping gradient norms for this optimizer step."""
         for expert_name, expert in self.experts.items():
             parameters = list(expert.named_parameters())
