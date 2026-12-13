@@ -1,6 +1,7 @@
 """Tests for observational client/expert training diagnostics."""
 import csv
 import json
+import pickle
 import tempfile
 import unittest
 from pathlib import Path
@@ -229,6 +230,10 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
                 num_clients=100,
                 participation_rate=0.05,
             )
+            # Trainer is pickled into spawn workers; diagnostics must retain
+            # no live CSV handles after writing the one-time profile.
+            self.assertEqual(diagnostics._files, {})
+            pickle.dumps(diagnostics)
             diagnostics.close()
 
             metadata = json.loads(
