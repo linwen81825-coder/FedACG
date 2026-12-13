@@ -171,8 +171,10 @@ class Client():
 
         active_aggregation = self.args.server.get('expert_aggregation', 'equal') == 'active'
         activity_diagnostics = int(self.args.server.get('expert_activity_log_interval', 0)) > 0
-        activity = (ExpertActivity(self.model)
-                    if active_aggregation or activity_diagnostics else None)
+        activity = (
+            ExpertActivity(self.model, collect_diagnostics=activity_diagnostics)
+            if active_aggregation or activity_diagnostics else None
+        )
         self.active_experts = frozenset()
         self.expert_token_counts = {}
         self.expert_routing_stats = {}
