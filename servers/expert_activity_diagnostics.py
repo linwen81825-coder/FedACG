@@ -129,7 +129,7 @@ class ExpertActivityDiagnostics:
     @staticmethod
     def _state_norm(state_dict, keys):
         squared_norm = None
-        for key in keys:
+        for key in sorted(keys):
             term = state_dict[key].detach().float().pow(2).sum()
             squared_norm = term if squared_norm is None else squared_norm + term
         return math.sqrt(float(squared_norm.item())) if squared_norm is not None else 0.0
@@ -137,7 +137,7 @@ class ExpertActivityDiagnostics:
     @staticmethod
     def _state_difference_norm(current_state, previous_state, keys):
         squared_norm = None
-        for key in keys:
+        for key in sorted(keys):
             difference = (
                 current_state[key].detach().float()
                 - previous_state[key].detach().float()
