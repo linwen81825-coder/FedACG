@@ -48,7 +48,7 @@ The script writes the normal training log under `logs/`. For the default five-ro
 
 The default 1000-round run (interval 50) keeps the original experiment directory name without a suffix.
 
-Detailed CSV records are sampled at round 1, every `DIAGNOSTIC_INTERVAL` rounds, and the final round. Consecutive expert-inactivity counters are still updated internally on every round, so the sampled inactivity values remain exact.
+Detailed CSV records are sampled at round 1, every `DIAGNOSTIC_INTERVAL` rounds, and the final round. On unsampled rounds, clients collect only expert dispatch counts; gate, entropy, and gradient diagnostics are computed only on sampled rounds. Current and maximum consecutive expert-inactivity counters are still updated internally on every round, so the sampled inactivity values remain exact.
 
 With the configured four MoE blocks, four experts per block, five participating clients, and 1000 rounds at interval 50, expected row counts are approximately:
 
