@@ -17,6 +17,9 @@ expert_hidden_dim: 512
 moe_output_scale: 1.0
 # Independently move classification or attention output projection into experts.
 expert_classifier: False
+# cls preserves the original classifier; all_tokens averages routed token logits.
+# all_tokens requires expert_classifier=True.
+expert_classifier_pooling: cls
 expert_attention_output: False
 
 base_grid_size: 8
