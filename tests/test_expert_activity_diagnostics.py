@@ -1,5 +1,6 @@
-"""Unit tests for observational expert exposure/momentum diagnostics."""
+"""Tests for observational client/expert training diagnostics."""
 import csv
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,17 +15,79 @@ from servers.base import ServerM
 from servers.expert_activity_diagnostics import ExpertActivityDiagnostics
 
 
-class ExpertActivityDiagnosticsTest(unittest.TestCase):
+def make_model(expert_classifier=True):
+    return SwitchTransformer(
+        None,
+        num_classes=3,
+        patch_size=4,
+        embed_dim=8,
+        depth=1,
+        num_heads=2,
+        num_experts=4,
+        top_k=2,
+        expert_hidden_dim=16,
+        base_grid_size=2,
+        expert_classifier=expert_classifier,
+    )
+
+
+class ExpertActivityCollectorTest(unittest.TestCase):
+    def test_collects_token_gate_cls_patch_and_gradient_statistics(self):
+        model = make_model(expert_classifier=True)
+        for module in model.modules():
+            if isinstance(module, TopKMoE):
+                with torch.no_grad():
+                    module.router.weight.zero_()
+                    module.router.bias.copy_(torch.tensor([4.0, 3.0, -3.0, -4.0]))
+
+        activity = ExpertActivity(model)
+        activity.begin_batch()
+        output = model(torch.randn(2, 3, 8, 8))
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        optimizer.zero_grad()
+        (output["logit"].sum() + output["aux_loss"]).backward()
+        activity.record_gradients(model)
+        optimizer.step()
+        activity.finish_step()
+        active = activity.close()
+
+        groups = switch_expert_parameter_groups(model)
+        expected = {name for name in groups if name.endswith(("experts.0", "experts.1"))}
+        self.assertEqual(active, expected)
+
+        for name in expected:
+            stats = activity.expert_stats[name]
+            # Two images, five tokens per image (one CLS + four patches), Top-2.
+            self.assertEqual(stats["token_count"], 10)
+            self.assertEqual(stats["cls_token_count"], 2)
+            self.assertEqual(stats["patch_token_count"], 8)
+            self.assertAlmostEqual(
+                stats["gate_mass"] + activity.expert_stats[
+                    name.rsplit(".experts.", 1)[0] + ".experts." +
+                    ("1" if name.endswith("experts.0") else "0")
+                ]["gate_mass"],
+                10.0,
+                places=4,
+            )
+            self.assertGreater(stats["grad_norm_mean"], 0.0)
+            self.assertGreater(stats["ffn_grad_norm_mean"], 0.0)
+            self.assertGreater(stats["head_grad_norm_mean"], 0.0)
+
+        for name in groups:
+            if name not in expected:
+                stats = activity.expert_stats[name]
+                self.assertEqual(stats["token_count"], 0)
+                self.assertEqual(stats["grad_norm_mean"], 0.0)
+
+        layer_stats = next(iter(activity.layer_stats.values()))
+        self.assertGreater(layer_stats["router_entropy"], 0.0)
+        self.assertGreaterEqual(layer_stats["router_load_cv"], 0.0)
+        self.assertGreater(layer_stats["router_grad_norm_mean"], 0.0)
+
+
+class ExpertTrainingDiagnosticsTest(unittest.TestCase):
     def setUp(self):
-        self.model = SwitchTransformer(
-            None,
-            embed_dim=8,
-            depth=1,
-            num_heads=2,
-            num_experts=4,
-            top_k=2,
-            expert_hidden_dim=16,
-        )
+        self.model = make_model(expert_classifier=True)
         self.groups = switch_expert_parameter_groups(self.model)
         config = OmegaConf.create({
             "server": {
@@ -32,101 +95,139 @@ class ExpertActivityDiagnosticsTest(unittest.TestCase):
                 "momentum": 0.85,
                 "expert_momentum_mode": "fixed",
                 "expert_aggregation": "equal",
+                "expert_fixed_momentum": None,
             },
-            "trainer": {"global_rounds": 3},
+            "trainer": {"global_rounds": 2},
         })
         self.server = ServerM(config)
         self.server.set_momentum(self.model)
 
-    def test_csv_contains_exposure_and_preupdate_momentum_metrics(self):
+    def test_writes_client_expert_round_and_layer_diagnostics(self):
         names = sorted(self.groups)
-        expert0, expert1, expert2 = names[:3]
+        expert0, expert1 = names[:2]
+        local_deltas = {
+            key: [torch.zeros_like(value), torch.zeros_like(value)]
+            for key, value in self.server.global_delta.items()
+        }
 
-        for value in self.server.global_momentum.values():
-            value.fill_(2.0)
+        for key in self.groups[expert0]:
+            local_deltas[key][0].fill_(0.1)
+            local_deltas[key][1].fill_(0.1)
+        for key in self.groups[expert1]:
+            local_deltas[key][0].fill_(0.1)
+            local_deltas[key][1].fill_(-0.1)
+
+        for key, values in local_deltas.items():
+            self.server.global_delta[key].copy_((values[0] + values[1]) / 2.0)
+            self.server.global_momentum[key].fill_(1.0)
+
         with tempfile.TemporaryDirectory() as temp_dir:
             diagnostics = ExpertActivityDiagnostics(
-                self.model,
-                Path(temp_dir) / "expert_activity_diagnostics.csv",
-                interval=50,
-                total_rounds=3,
+                self.model, Path(temp_dir), interval=1, total_rounds=1
             )
             momentum_before = diagnostics.snapshot_momentum(self.server)
+            client_expert_stats = []
+            for client_index in range(2):
+                stats = {}
+                for expert_name in self.groups:
+                    count = 10 if expert_name == expert0 else (
+                        5 if expert_name == expert1 else 0
+                    )
+                    stats[expert_name] = {
+                        "token_count": count,
+                        "cls_token_count": count // 5,
+                        "patch_token_count": count - count // 5,
+                        "gate_mass": float(count) * 0.5,
+                        "cls_gate_mass": float(count // 5) * 0.5,
+                        "patch_gate_mass": float(count - count // 5) * 0.5,
+                        "mean_selected_gate": 0.5 if count else 0.0,
+                        "mean_router_probability": 0.25,
+                        "grad_norm_mean": 0.3,
+                        "ffn_grad_norm_mean": 0.2,
+                        "head_grad_norm_mean": 0.1,
+                    }
+                client_expert_stats.append(stats)
 
-            for key in self.server.global_delta:
-                self.server.global_delta[key].zero_()
-            for key in self.groups[expert0]:
-                self.server.global_delta[key].fill_(1.0)
-            for key in self.groups[expert1]:
-                self.server.global_delta[key].fill_(-1.0)
-
+            layer_name = next(iter(diagnostics.router_groups))
+            client_layer_stats = [
+                {
+                    layer_name: {
+                        "token_positions": 50,
+                        "router_entropy": 1.2,
+                        "router_load_cv": 0.1,
+                        "router_importance_cv": 0.2,
+                        "router_grad_norm_mean": 0.4,
+                    }
+                }
+                for _ in range(2)
+            ]
             diagnostics.record_round(
                 round_index=1,
-                client_token_counts=[
-                    {expert0: 10, expert1: 5},
-                    {expert0: 2},
-                ],
-                participating_clients=2,
+                client_ids=[7, 3],
+                client_expert_stats=client_expert_stats,
+                client_layer_stats=client_layer_stats,
+                local_deltas=local_deltas,
+                local_loss_dicts={"loss/cifar10": [1.0, 2.0]},
                 momentum_before=momentum_before,
                 server=self.server,
+                current_lr=0.01,
+                round_seconds=12.5,
+                test_accuracy=55.5,
             )
             diagnostics.close()
 
-            with (Path(temp_dir) / "expert_activity_diagnostics.csv").open(
+            def read_rows(filename):
+                with (Path(temp_dir) / filename).open(
+                    newline="", encoding="utf-8"
+                ) as handle:
+                    return list(csv.DictReader(handle))
+
+            client_rows = read_rows("client_expert.csv")
+            expert_rows = read_rows("expert_round.csv")
+            layer_rows = read_rows("client_layer.csv")
+            round_rows = read_rows("round_summary.csv")
+
+        self.assertEqual(len(client_rows), 2 * len(self.groups))
+        self.assertEqual(len(expert_rows), len(self.groups))
+        self.assertEqual(len(layer_rows), 2 * len(self.server.global_delta) * 0 + 2)
+        self.assertEqual(len(round_rows), 1)
+
+        expert1_row = next(row for row in expert_rows if row["expert_name"] == expert1)
+        self.assertAlmostEqual(float(expert1_row["pairwise_conflict_rate"]), 1.0, places=6)
+        self.assertAlmostEqual(float(expert1_row["token_count"]), 10.0, places=6)
+        self.assertEqual(round_rows[0]["test_accuracy"], "55.5")
+        self.assertEqual(round_rows[0]["participating_clients"], "2")
+
+    def test_run_metadata_preserves_five_clients_per_round(self):
+        class TinyDataset:
+            targets = [0, 0, 1, 1, 2, 2]
+            classes = ["zero", "one", "two"]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            diagnostics = ExpertActivityDiagnostics(
+                self.model, Path(temp_dir), interval=10, total_rounds=2
+            )
+            diagnostics.write_run_metadata(
+                config={"trainer": {"participation_rate": 0.05}},
+                train_dataset=TinyDataset(),
+                client_split_ids={0: [0, 1, 2], 1: [3, 4, 5]},
+                num_clients=100,
+                participation_rate=0.05,
+            )
+            diagnostics.close()
+
+            metadata = json.loads(
+                (Path(temp_dir) / "run_config.json").read_text(encoding="utf-8")
+            )
+            with (Path(temp_dir) / "client_data_profile.csv").open(
                 newline="", encoding="utf-8"
             ) as handle:
-                rows = {
-                    row["expert_name"]: row
-                    for row in csv.DictReader(handle)
-                }
+                profiles = list(csv.DictReader(handle))
 
-        row0 = rows[expert0]
-        self.assertEqual(int(row0["token_count"]), 12)
-        self.assertEqual(int(row0["active_clients"]), 2)
-        self.assertAlmostEqual(float(row0["token_exposure_ratio"]), 12 / 17, places=6)
-        self.assertAlmostEqual(float(row0["momentum_update_cosine"]), 1.0, places=5)
-        self.assertAlmostEqual(float(row0["momentum_projection_ratio"]), 1.7, places=5)
-        self.assertAlmostEqual(float(row0["momentum_update_norm_ratio"]), 1.7, places=5)
-
-        row1 = rows[expert1]
-        self.assertEqual(int(row1["token_count"]), 5)
-        self.assertEqual(int(row1["active_clients"]), 1)
-        self.assertAlmostEqual(float(row1["momentum_update_cosine"]), -1.0, places=5)
-        self.assertAlmostEqual(float(row1["momentum_projection_ratio"]), -1.7, places=5)
-
-        row2 = rows[expert2]
-        self.assertEqual(int(row2["token_count"]), 0)
-        self.assertEqual(int(row2["active_clients"]), 0)
-        self.assertEqual(int(row2["consecutive_inactive_rounds"]), 1)
-        self.assertEqual(row2["momentum_update_cosine"], "")
-        self.assertAlmostEqual(float(row2["momentum_projection_ratio"]), 0.0, places=8)
-        self.assertGreater(float(row2["momentum_update_norm_ratio"]), 1e10)
-
-    def test_expert_activity_counts_dispatched_tokens(self):
-        for module in self.model.modules():
-            if isinstance(module, TopKMoE):
-                with torch.no_grad():
-                    module.router.weight.zero_()
-                    module.router.bias.copy_(torch.tensor([4.0, 3.0, -3.0, -4.0]))
-
-        activity = ExpertActivity(self.model)
-        activity.begin_batch()
-        output = self.model(torch.randn(2, 3, 8, 8))
-        optimizer = torch.optim.SGD(self.model.parameters(), lr=0.01)
-        optimizer.zero_grad()
-        output["logit"].sum().backward()
-        optimizer.step()
-        activity.finish_step()
-        active = activity.close()
-
-        expected = {name for name in self.groups if name.endswith((".0", ".1"))}
-        self.assertEqual(active, expected)
-        # 2 images x (1 CLS + 4 patches) tokens, routed to each top-2 expert.
-        for name in expected:
-            self.assertEqual(activity.token_counts[name], 10)
-        for name in self.groups:
-            if name not in expected:
-                self.assertEqual(activity.token_counts.get(name, 0), 0)
+        self.assertEqual(metadata["participation_rate"], 0.05)
+        self.assertEqual(metadata["effective_clients_per_round"], 5)
+        self.assertEqual(len(profiles), 2)
+        self.assertEqual(int(profiles[0]["sample_count"]), 3)
 
 
 if __name__ == "__main__":
