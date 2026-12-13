@@ -106,6 +106,8 @@ python scripts/analyze_expert_training_diagnostics.py \
   checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085_5round_probe/diagnostics
 ```
 
+For the full 1000-round run, remove the `_5round_probe` suffix from the diagnostics directory.
+
 The analysis creates:
 
 - `expert_summary.csv`: per-expert averages and conflict statistics;
