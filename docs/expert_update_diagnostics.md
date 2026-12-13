@@ -1,13 +1,14 @@
 # Expert update diagnostics (read-only)
 
-Based on ab9dd37; fixed-momentum, equal-weight FedACG. All original settings
+Based on ab9dd37; fixed-momentum FedACG with equal or active expert aggregation. All original settings
 are unchanged. The extended mode is off by default. No client weights, optimizer,
 expert momentum, router decisions, or shared parameter updates are changed.
 
 ## Run
 
 ```bash
-bash scripts/run_expert_update_diagnostics.sh 0
+bash scripts/run_expert_update_diagnostics.sh 0 equal
+bash scripts/run_expert_update_diagnostics.sh 1 active
 ```
 
 Uses the original CIFAR-10 alpha=0.1, 100 clients, 5 selected per round,
@@ -51,8 +52,13 @@ either round has no observed distribution. JS uses base 2, entropy is in bits.
 ESS ratio is (sum counts)^2 / sum(counts^2) / selected_clients.
 
 Cosine valid-client threshold is norm > 1e-8; unavailable values are blank.
-Uniform aggregation uses all selected clients; active-only norm is a diagnostic
-counterfactual, not an applied update. Retention = norm(mean delta)/mean(norm(delta)).
+Uniform geometry always uses all selected clients in either mode, and active-only
+geometry uses only the active cohort; both are recorded side by side. Active-only
+retention is computed in its own cohort. For head subgroups the active-only quantity
+uses CLS activity and is a diagnostic counterfactual (the actual active policy uses
+whole-expert token activity). Actual global update is measured separately. For an
+entirely inactive expert in active mode, lookahead is proposed but not applied and
+server innovation is zero. Retention = norm(mean delta)/mean(norm(delta)).
 Local deltas are lookahead-relative; negative alignment alone is not proof of harmful
 momentum. Parallel is measured along old momentum; orthogonal is the residual norm.
 Actual global update is measured from pre-lookahead model to final aggregated model.

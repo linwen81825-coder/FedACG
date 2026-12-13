@@ -1,4 +1,4 @@
-"""Read-only diagnostics for fixed-beta, equal-weight FedACG."""
+"""Read-only diagnostics for fixed-beta, equal/active FedACG."""
 import csv
 import copy
 import math
@@ -119,13 +119,17 @@ def geometry(keys, local_deltas, history, beta, active, class_counts=None):
     if math.isfinite(hist_norm) and hist_norm > EPS:
         hcos = (hist_dot[valid] / (norms[valid] * hist_norm)).clamp(-1, 1)
         hc = hcos[torch.isfinite(hcos)].tolist()
-    # Actual baseline uses all selected clients, including zero updates.
+    # Uniform counterfactual uses all selected clients, including zero updates.
     all_finite = bool(torch.isfinite(gram).all())
     uniform_norm = math.sqrt(max(uniform_sq, 0)) if all_finite and n else None
     avg_norm = float(norms.mean()) if all_finite and n else None
     active_norm = None
+    active_retention = None
     if active_idx and all_finite:
         active_norm = math.sqrt(max(active_sq, 0))
+        active_mean_norm = float(norms[active_idx].mean())
+        if active_mean_norm > EPS:
+            active_retention = min(1., active_norm / active_mean_norm)
     retention = min(1., uniform_norm / avg_norm) if avg_norm and avg_norm > EPS else None
     parallel = None
     orthogonal = None
@@ -156,6 +160,7 @@ def geometry(keys, local_deltas, history, beta, active, class_counts=None):
         'update_cancellation_ratio': 1-retention if retention is not None else None,
         'uniform_update_norm': uniform_norm,
         'active_only_update_norm': active_norm,
+        'active_only_update_retention_ratio': active_retention,
         'history_valid_clients': len(hc),
         'client_history_cos_mean': mean(hc),
         'client_history_cos_std': std(hc),
@@ -221,7 +226,8 @@ class ExpertUpdateDiagnostics:
             beta = float(server._momentum_coefficient(sorted(keys)[0]))
             meta = self.routing(name, counts, details)
             active = [c.get(name, 0) > 0 for c in counts]
-            common = {'round': round_index, 'expert_name': name}
+            common = {'round': round_index, 'expert_name': name,
+                      'aggregation': 'active' if getattr(server, 'active_expert_aggregation', False) else 'equal'}
             rows.append((keys, {**common, **meta, **geometry(keys, local_deltas, server.global_momentum, beta, active,
                                                               [d.get(name, {}).get("class_counts", []) for d in details])}))
             if self.group_interval and (round_index == 1 or round_index % self.group_interval == 0 or final_round):

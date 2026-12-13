@@ -17,7 +17,7 @@ expert_momentum_log_interval: 50
 
 # Observational diagnostics only; 0 disables. Does not change aggregation or training.
 expert_activity_log_interval: 0
-# Extended observational diagnostics (requires activity diagnostics + fixed/equal).
+# Extended observational diagnostics (requires activity diagnostics + fixed momentum + equal/active).
 expert_update_diagnostics: False
 expert_parameter_log_interval: 10
 expert_functional_log_interval: 0

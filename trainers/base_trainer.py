@@ -99,8 +99,8 @@ class Trainer():
         if activity_interval > 0:
             if not self.args.server.get('FedACG') or self.args.server.momentum <= 0:
                 raise ValueError('expert activity diagnostics require FedACG with positive momentum')
-            if self.args.server.get('expert_aggregation', 'equal') != 'equal':
-                raise ValueError('expert activity diagnostics require expert_aggregation=equal')
+            if self.args.server.get('expert_aggregation', 'equal') not in ('equal', 'active'):
+                raise ValueError('expert activity diagnostics require expert_aggregation=equal or active')
             if getattr(self.server, 'expert_momentum_mode', 'fixed') != 'fixed':
                 raise ValueError('expert activity diagnostics require fixed expert momentum')
             from servers.expert_activity_diagnostics import ExpertActivityDiagnostics

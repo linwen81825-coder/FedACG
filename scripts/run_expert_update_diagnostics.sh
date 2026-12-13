@@ -1,20 +1,25 @@
 #!/usr/bin/env bash
 # Run fixed-beta FedACG with extended observational expert diagnostics.
 # The existing test dataset is an exploratory probe, not a tuning/validation set.
-# From the repository root: bash scripts/run_expert_update_diagnostics.sh [GPU]
+# From the repository root: bash scripts/run_expert_update_diagnostics.sh [GPU] [equal|active]
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 export CUDA_VISIBLE_DEVICES="${1:-0}"
+mode="${2:-equal}"
+case "$mode" in
+  equal|active) ;;
+  *) echo "Usage: $0 [GPU] [equal|active]" >&2; exit 2 ;;
+esac
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
-name="${EXP_NAME:-FedACG_Switch_aux001_expertClassifier_ExpertUpdateDiagnostics_beta085}"
+name="${EXP_NAME:-FedACG_Switch_aux001_expertClassifier_ExpertUpdateDiagnostics_${mode}_beta085}"
 mkdir -p logs
 echo "GPU $CUDA_VISIBLE_DEVICES | $name | logs/$name.log"
 
 python -u federated_train.py \
   server=FedACG client=ACG server.momentum=0.85 \
-  server.expert_aggregation=equal server.expert_momentum_mode=fixed \
+  server.expert_aggregation="$mode" server.expert_momentum_mode=fixed \
   server.expert_activity_log_interval=50 server.expert_update_diagnostics=True \
   server.expert_parameter_log_interval=10 server.expert_functional_log_interval=50 \
   server.expert_functional_samples=1024 server.expert_functional_dataset=test \
