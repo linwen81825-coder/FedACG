@@ -33,31 +33,33 @@ The run script uses the dataset path `/home/lw/Project/dataset`. Change only `da
 From the repository root:
 
 ```bash
-bash scripts/run_expert_activity_diagnostics.sh 0 5
+bash scripts/run_expert_activity_diagnostics.sh 0 5 1
 ```
 
-The first argument selects the visible GPU; the second sets the number of rounds. Use 5 rounds for the initial history-direction probe. To run the full baseline, omit the second argument or pass `1000`:
+The first argument selects the visible GPU; the second sets the number of rounds; the optional third argument sets the diagnostic sampling interval. A five-round probe defaults to interval 1, so all five rounds are recorded. A 1000-round run defaults to interval 50. To run the full baseline, omit the second argument or pass `1000`:
 
 ```bash
 bash scripts/run_expert_activity_diagnostics.sh 0
 ```
 
-The script writes the normal training log under `logs/`. Diagnostic outputs for the five-round probe are saved under:
+The script writes the normal training log under `logs/`. For the default five-round probe, diagnostic outputs are saved under:
 
-`checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085_5round_probe/diagnostics/`
+`checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085_r5_diag1/diagnostics/`
 
-The default 1000-round run omits the `_5round_probe` suffix.
+The default 1000-round run (interval 50) keeps the original experiment directory name without a suffix.
 
-The diagnostic interval controls console summaries only. CSV files are written every global round.
+Detailed CSV records are sampled at round 1, every `DIAGNOSTIC_INTERVAL` rounds, and the final round. Consecutive expert-inactivity counters are still updated internally on every round, so the sampled inactivity values remain exact.
 
-With the configured four MoE blocks, four experts per block, five participating clients, and 1000 rounds, expected row counts are approximately:
+With the configured four MoE blocks, four experts per block, five participating clients, and 1000 rounds at interval 50, expected row counts are approximately:
 
-- `round_summary.csv`: 1000 rows;
-- `expert_round.csv`: 16,000 rows;
-- `client_expert.csv`: 80,000 rows;
-- `client_layer.csv`: 20,000 rows;
-- `client_round.csv`: 5,000 rows;
+- `round_summary.csv`: 21 rows;
+- `expert_round.csv`: 336 rows;
+- `client_expert.csv`: 1,680 rows;
+- `client_layer.csv`: 420 rows;
+- `client_round.csv`: 105 rows;
 - `client_data_profile.csv`: 100 rows.
+
+For the five-round probe at interval 1, expected row counts are 5 in `round_summary.csv`, 80 in `expert_round.csv`, 400 in `client_expert.csv`, 100 in `client_layer.csv`, and 25 in `client_round.csv`; `client_data_profile.csv` still has 100 rows.
 
 For the five-round probe, expected row counts are 5 in `round_summary.csv`, 80 in `expert_round.csv`, 400 in `client_expert.csv`, 100 in `client_layer.csv`, and 25 in `client_round.csv`; `client_data_profile.csv` still has 100 rows.
 
@@ -103,10 +105,10 @@ After the five-round probe, run:
 
 ```bash
 python scripts/analyze_expert_training_diagnostics.py \
-  checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085_5round_probe/diagnostics
+  checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085_r5_diag1/diagnostics
 ```
 
-For the full 1000-round run, remove the `_5round_probe` suffix from the diagnostics directory.
+For the full 1000-round run, use the unsuffixed `FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085/diagnostics` directory.
 
 The analysis creates:
 
