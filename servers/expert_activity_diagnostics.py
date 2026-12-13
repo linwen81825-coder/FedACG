@@ -45,7 +45,6 @@ class ExpertActivityDiagnostics:
         "cls_token_count", "patch_token_count",
         "cls_exposure_ratio", "patch_exposure_ratio",
         "gate_mass", "mean_selected_gate", "mean_router_probability",
-        "active_clients", "participating_clients", "active_client_fraction",
         "mean_grad_norm", "mean_ffn_grad_norm", "mean_head_grad_norm",
         "aggregated_innovation_norm", "server_step_norm",
         "server_step_momentum_cosine", "momentum_norm", "momentum_beta",
