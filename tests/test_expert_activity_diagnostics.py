@@ -275,6 +275,7 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
             row for row in expert_rows if row["expert_name"] == inactive_name
         )
         self.assertEqual(int(inactive_row["consecutive_inactive_rounds"]), 1)
+        self.assertEqual(int(inactive_row["max_consecutive_inactive_rounds"]), 1)
         self.assertEqual(round_rows[0]["test_accuracy"], "55.5")
         self.assertGreater(float(round_rows[0]["expert_server_step_norm"]), 0.0)
         self.assertEqual(round_rows[0]["participating_clients"], "2")
@@ -326,28 +327,32 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
     def test_unsampled_rounds_still_update_inactivity_counters(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             diagnostics = ExpertActivityDiagnostics(
-                self.model, Path(temp_dir), interval=50, total_rounds=3
+                self.model, Path(temp_dir), interval=50, total_rounds=4
             )
             stats = [{
                 name: {"token_count": 0}
                 for name in self.groups
             }]
-            diagnostics.record_round(
-                round_index=2,
-                client_ids=[4],
-                client_expert_stats=stats,
-                client_layer_stats=[{}],
-                local_deltas={},
-                local_loss_dicts={},
-                momentum_before={},
-                server=None,
-                current_lr=0.01,
-                round_seconds=1.0,
-                previous_model_state={},
-                updated_model_state={},
-            )
+            for round_index in (2, 3):
+                diagnostics.record_round(
+                    round_index=round_index,
+                    client_ids=[4],
+                    client_expert_stats=stats,
+                    client_layer_stats=[{}],
+                    local_deltas={},
+                    local_loss_dicts={},
+                    momentum_before={},
+                    server=None,
+                    current_lr=0.01,
+                    round_seconds=1.0,
+                    previous_model_state={},
+                    updated_model_state={},
+                )
             self.assertTrue(all(
-                count == 1 for count in diagnostics.inactive_rounds.values()
+                count == 2 for count in diagnostics.inactive_rounds.values()
+            ))
+            self.assertTrue(all(
+                count == 2 for count in diagnostics.max_inactive_rounds.values()
             ))
             self.assertEqual(list(Path(temp_dir).iterdir()), [])
             diagnostics.close()
