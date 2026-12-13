@@ -236,6 +236,11 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
         expert1_row = next(row for row in expert_rows if row["expert_name"] == expert1)
         self.assertAlmostEqual(float(expert1_row["pairwise_conflict_rate"]), 1.0, places=6)
         self.assertAlmostEqual(float(expert1_row["token_count"]), 10.0, places=6)
+        # The two client updates cancel, so a consensus direction and ratios
+        # normalized by its norm are undefined rather than artificially huge.
+        self.assertEqual(expert1_row["momentum_projection_ratio"], "")
+        self.assertEqual(expert1_row["momentum_update_norm_ratio"], "")
+        self.assertEqual(expert1_row["momentum_correction_perpendicular_fraction"], "")
         expert0_row = next(row for row in expert_rows if row["expert_name"] == expert0)
         self.assertGreater(float(expert0_row["server_step_norm"]), 0.0)
         self.assertAlmostEqual(
@@ -288,6 +293,12 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
         self.assertAlmostEqual(
             parallel["history_consensus_step_relative_difference"], 0.0, places=6
         )
+
+        zero_update = ExpertActivityDiagnostics._momentum_direction_metrics(
+            parallel_history, torch.zeros_like(update), 0.5, parallel_history
+        )
+        self.assertIsNone(zero_update["momentum_correction_perpendicular_fraction"])
+        self.assertIsNone(zero_update["history_consensus_step_cosine"])
 
         orthogonal_history = torch.tensor([0.0, 4.0])
         orthogonal = ExpertActivityDiagnostics._momentum_direction_metrics(
