@@ -33,10 +33,10 @@ The run script uses the dataset path `/home/lw/Project/dataset`. Change only `da
 From the repository root:
 
 ```bash
-bash scripts/run_expert_activity_diagnostics.sh 0
+bash scripts/run_expert_activity_diagnostics.sh 0 5
 ```
 
-The optional argument selects the visible GPU. The script writes the normal training log under `logs/`. Diagnostic outputs are saved under:
+The first argument selects the visible GPU; the second sets the number of rounds. Use 5 rounds for the initial history-direction probe. Omitting the second argument preserves the original 1000-round run. The script writes the normal training log under `logs/`. Diagnostic outputs are saved under:
 
 `checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085/diagnostics/`
 
@@ -69,6 +69,10 @@ One row per global round. Contains participating-client count, learning rate, lo
 
 One row per expert per global round. Contains total routed-token exposure, CLS/Patch dispatch counts, gate mass, active-client fraction, consecutive inactive rounds, gradient norms, aggregated expert innovation norm relative to the lookahead broadcast, actual server-step norm from the pre-lookahead model, historical momentum norm, momentum/innovation cosine, signed projection ratio, norm ratio, and client-update conflict statistics. With Top-2 routing, each input token contributes two expert-dispatch slots; `token_exposure_ratio` is an expert's share of all dispatch slots in that MoE layer, so the ratios across experts sum to one.
 
+It also decomposes the historical momentum correction `beta * m_old` into components parallel and perpendicular to the current-round equal-weight client consensus `Delta`. The component fractions are normalized by `||m_old||`; the perpendicular-to-update ratio is `beta * ||m_perp|| / ||Delta||`.
+
+For a direction-only counterfactual, the historical momentum vector is replaced by a vector with the **same norm** as `m_old` but pointing along `Delta`. The file records the cosine and relative difference between the actual FedACG server step `Delta + beta * m_old` and this same-magnitude consensus-direction step. This isolates directional information in history from a mere momentum-magnitude change. If `Delta` is zero, direction-dependent fields are left blank.
+
 ### `client_expert.csv`
 
 One row per participating client, expert, and round. Contains the client ID, routed-token counts, CLS/Patch counts, client-local exposure ratios, gate statistics, router probability, average pre-clipping expert/FFN/classifier-head gradient norms, expert/FFN/head local update norms, cosine to pre-round historical momentum, and cosine to the mean client update.
@@ -98,7 +102,7 @@ The analysis creates:
 - `layer_summary.csv`: per-layer router behavior;
 - `client_heterogeneity.csv`: descriptive associations between client label heterogeneity and client-expert behavior;
 - `client_summary.csv`: per-client local-loss statistics and label-profile summaries;
-- `diagnostic_report.md`: concise experiment summary.
+- `diagnostic_report.md`: concise experiment summary, including the historical-momentum perpendicular fraction and comparison with the same-magnitude consensus-direction counterfactual.
 
 Aggregated innovations are client deltas measured from the FedACG-lookahead model; they are not the complete global parameter displacement. Actual server-step norms separately measure the change from the pre-lookahead global model and therefore include the lookahead contribution. Correlations are descriptive, not causal. Pooled correlations can be confounded by training time and layer identity. Inspect per-expert and per-client traces and repeat promising findings across seeds before using them to motivate a new aggregation rule.
 
