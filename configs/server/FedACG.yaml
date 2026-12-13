@@ -17,6 +17,13 @@ expert_momentum_log_interval: 50
 
 # Observational diagnostics only; 0 disables. Does not change aggregation or training.
 expert_activity_log_interval: 0
+# Extended observational diagnostics (requires activity diagnostics + fixed/equal).
+expert_update_diagnostics: False
+expert_parameter_log_interval: 10
+expert_functional_log_interval: 0
+expert_functional_samples: 1024
+# Prefer a separate validation split; test is exploratory only if explicitly selected.
+expert_functional_dataset: validation
 
 # 2x2 ablation: equal/consensus aggregation and fixed/consensus momentum.
 # active: equal-weight aggregation among clients that routed tokens to each expert.

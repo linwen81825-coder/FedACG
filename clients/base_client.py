@@ -171,10 +171,11 @@ class Client():
 
         active_aggregation = self.args.server.get('expert_aggregation', 'equal') == 'active'
         activity_diagnostics = int(self.args.server.get('expert_activity_log_interval', 0)) > 0
-        activity = (ExpertActivity(self.model)
+        activity = (ExpertActivity(self.model, detailed=bool(self.args.server.get("expert_update_diagnostics", False)))
                     if active_aggregation or activity_diagnostics else None)
         self.active_experts = frozenset()
         self.expert_token_counts = {}
+        self.expert_routing_details = {}
 
         for local_epoch in range(self.args.trainer.local_epochs):
             end = time.time()
@@ -184,7 +185,7 @@ class Client():
                 images, labels = images.to(self.device), labels.to(self.device)
                 self.model.zero_grad()
                 if activity is not None:
-                    activity.begin_batch()
+                    activity.begin_batch(labels)
 
                 with autocast(enabled=self.args.use_amp):
                     losses = self._algorithm(images, labels)
@@ -221,6 +222,7 @@ class Client():
         if activity is not None:
             self.active_experts = activity.close()
             self.expert_token_counts = dict(activity.token_counts)
+            self.expert_routing_details = activity.details
 
         self.model.to('cpu')
         self.global_model.to('cpu')

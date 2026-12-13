@@ -86,6 +86,13 @@ class Trainer():
         # Optional diagnostics only: keep the original FedACG/equal-aggregation
         # path intact and collect per-expert routing/momentum statistics.
         self.expert_activity_diagnostics = None
+        self.expert_update_diagnostics = None
+        self.expert_functional_interval = int(args.server.get('expert_functional_log_interval', 0))
+        extended = bool(args.server.get('expert_update_diagnostics', False))
+        if self.expert_functional_interval < 0 or (self.expert_functional_interval and not extended):
+            raise ValueError('functional diagnostics require extended diagnostics and a nonnegative interval')
+        if extended and (args.get('load_model_path') or ablation_mode != 'all'):
+            raise ValueError('extended diagnostics require a fresh run without frozen parameters')
         activity_interval = int(self.args.server.get('expert_activity_log_interval', 0))
         if activity_interval < 0:
             raise ValueError('expert_activity_log_interval must be nonnegative (0 disables diagnostics)')
@@ -104,6 +111,27 @@ class Trainer():
                 total_rounds=self.global_rounds,
             )
 
+        if extended:
+            if self.expert_activity_diagnostics is None:
+                raise ValueError('expert_update_diagnostics requires expert_activity_log_interval > 0')
+            from servers.expert_update_diagnostics import ExpertUpdateDiagnostics
+            self.expert_update_diagnostics = ExpertUpdateDiagnostics(
+                self.model, self.exp_path, args.server.get('expert_parameter_log_interval', 10))
+            # Avoid silently appending a fresh experiment to old diagnostics.
+            for filename in ('expert_diagnostics.csv', 'expert_parameter_diagnostics.csv',
+                             'expert_functional_diagnostics.csv'):
+                if (self.exp_path / filename).exists():
+                    raise ValueError('Diagnostic output already exists; choose a new exp_name')
+        if self.expert_functional_interval:
+            self.expert_functional_source = str(args.server.get('expert_functional_dataset', 'validation'))
+            if self.expert_functional_source == 'validation' and 'validation' not in datasets and 'val' in datasets:
+                self.expert_functional_source = 'val'
+            if self.expert_functional_source not in ('validation', 'val', 'test') or self.expert_functional_source not in datasets:
+                raise ValueError('functional probe requires validation/val or explicitly selected test dataset')
+            if int(args.server.get('expert_functional_samples', 1024)) <= 0:
+                raise ValueError('expert_functional_samples must be positive')
+            if self.expert_functional_source == 'test':
+                logger.warning('Functional probe uses existing test set, exploratory diagnostics only; do not tune on it')
         self.datasets = datasets
         self.local_dataset_split_ids = get_dataset(self.args, self.datasets['train'], mode=self.args.split.mode)
 
@@ -171,6 +199,7 @@ class Trainer():
                     local_loss_dict,
                     client.active_experts if active_mode else None,
                     client.expert_token_counts if diagnostics_mode else None,
+                    client.expert_routing_details if self.expert_update_diagnostics is not None else None,
                 ))
             else:
                 result_queue.put((local_model, local_loss_dict))
@@ -219,6 +248,7 @@ class Trainer():
             diagnostics_mode = self.expert_activity_diagnostics is not None
             client_active_experts = []
             client_expert_token_counts = []
+            client_expert_routing_details = []
 
             # FedACG lookahead momentum
             if self.args.server.get('FedACG'):
@@ -248,6 +278,8 @@ class Trainer():
                         client_active_experts.append(result[2])
                     if diagnostics_mode:
                         client_expert_token_counts.append(result[3] or {})
+                    if self.expert_update_diagnostics is not None:
+                        client_expert_routing_details.append(result[4] or {})
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
@@ -267,6 +299,8 @@ class Trainer():
                         client_active_experts.append(result[2])
                     if diagnostics_mode:
                         client_expert_token_counts.append(result[3] or {})
+                    if self.expert_update_diagnostics is not None:
+                        client_expert_routing_details.append(result[4] or {})
                     for loss_key in local_loss_dict:
                         local_loss_dicts[loss_key].append(local_loss_dict[loss_key])
 
@@ -297,6 +331,11 @@ class Trainer():
                 self.expert_activity_diagnostics.snapshot_momentum(self.server)
                 if diagnostics_mode else None
             )
+            measured = None
+            if self.expert_update_diagnostics is not None:
+                measured = self.expert_update_diagnostics.measure(
+                    epoch + 1, local_deltas, self.server, client_expert_token_counts,
+                    client_expert_routing_details, final_round=epoch + 1 == self.global_rounds)
             updated_global_state_dict = self.server.aggregate(local_weights, local_deltas,
                                                               selected_client_ids, copy.deepcopy(global_state_dict), current_lr,
                                                               **aggregate_kwargs)
@@ -313,6 +352,17 @@ class Trainer():
                 preserve_frozen_state(updated_global_state_dict, prev_model_weight,
                                       self.server, self.frozen_ablation_keys)
             self.model.load_state_dict(updated_global_state_dict)
+            if measured is not None:
+                self.expert_update_diagnostics.write(measured, prev_model_weight, updated_global_state_dict)
+            interval = self.expert_functional_interval
+            if interval and ((epoch + 1) % interval == 0 or epoch + 1 == self.global_rounds):
+                from servers.expert_update_diagnostics import functional_probe
+                keys = {k for group in self.expert_update_diagnostics.groups.values() for k in group}
+                functional_probe(
+                    self.model, prev_model_weight, updated_global_state_dict, keys,
+                    self.datasets[self.expert_functional_source], self.eval_device, self.exp_path,
+                    epoch + 1, sample_count=int(self.args.server.get('expert_functional_samples', 1024)),
+                    source=self.expert_functional_source)
 
             local_datasets = [DatasetSplit(self.datasets['train'], idxs=self.local_dataset_split_ids[client_id]) for client_id in selected_client_ids]
 
