@@ -101,21 +101,28 @@ class Trainer():
                 raise ValueError('expert diagnostics require expert_aggregation=equal')
             if getattr(self.server, 'expert_momentum_mode', 'fixed') != 'fixed':
                 raise ValueError('expert diagnostics require fixed expert momentum')
-            from servers.expert_activity_diagnostics import ExpertActivityDiagnostics
-            self.expert_activity_diagnostics = ExpertActivityDiagnostics(
-                model=self.model,
-                output_dir=self.exp_path / 'diagnostics',
-                interval=activity_interval,
-                total_rounds=self.global_rounds,
-            )
-            self.expert_activity_diagnostics.write_run_metadata(
-                config=OmegaConf.to_container(self.args, resolve=True),
-                train_dataset=self.datasets['train'],
-                client_split_ids=self.local_dataset_split_ids,
-                num_clients=self.num_clients,
-                participation_rate=self.participation_rate,
-                subset_classes=self.args.dataset.get('subset_classes'),
-            )
+            try:
+                from servers.expert_activity_diagnostics import ExpertActivityDiagnostics
+                self.expert_activity_diagnostics = ExpertActivityDiagnostics(
+                    model=self.model,
+                    output_dir=self.exp_path / 'diagnostics',
+                    interval=activity_interval,
+                    total_rounds=self.global_rounds,
+                )
+                self.expert_activity_diagnostics.write_run_metadata(
+                    config=OmegaConf.to_container(self.args, resolve=True),
+                    train_dataset=self.datasets['train'],
+                    client_split_ids=self.local_dataset_split_ids,
+                    num_clients=self.num_clients,
+                    participation_rate=self.participation_rate,
+                    subset_classes=self.args.dataset.get('subset_classes'),
+                )
+            except Exception:
+                logger.exception(
+                    'Disabling optional expert diagnostics after initialization failure'
+                )
+                self.expert_activity_diagnostics = None
+                self.args.server.expert_activity_log_interval = 0
 
         test_loader = DataLoader(self.datasets["test"],
                                 batch_size=args.evaler.batch_size if args.evaler.batch_size > 0 else args.batch_size,
@@ -312,10 +319,21 @@ class Trainer():
                     logger.info('Active expert cohorts | min=%d mean=%.2f max=%d clients=%d idle=%d/%d',
                                 min(counts), np.mean(counts), max(counts),
                                 len(selected_client_ids), counts.count(0), len(counts))
-            momentum_before = (
-                self.expert_activity_diagnostics.snapshot_momentum(self.server)
-                if diagnostics_mode else None
-            )
+            momentum_before = None
+            if diagnostics_mode:
+                try:
+                    momentum_before = self.expert_activity_diagnostics.snapshot_momentum(
+                        self.server
+                    )
+                except Exception:
+                    logger.exception(
+                        'Disabling optional expert diagnostics after momentum snapshot failure'
+                    )
+                    try:
+                        self.expert_activity_diagnostics.close()
+                    finally:
+                        self.expert_activity_diagnostics = None
+                    diagnostics_mode = False
             updated_global_state_dict = self.server.aggregate(local_weights, local_deltas,
                                                               selected_client_ids, copy.deepcopy(global_state_dict), current_lr,
                                                               **aggregate_kwargs)
@@ -341,24 +359,33 @@ class Trainer():
                 )
 
             if diagnostics_mode:
-                self.expert_activity_diagnostics.record_round(
-                    round_index=epoch + 1,
-                    client_ids=client_result_ids,
-                    client_expert_stats=client_expert_stats,
-                    client_layer_stats=client_layer_stats,
-                    local_deltas=local_deltas,
-                    local_loss_dicts=local_loss_dicts,
-                    momentum_before=momentum_before,
-                    server=self.server,
-                    current_lr=current_lr,
-                    round_seconds=time.time() - round_started,
-                    previous_model_state=prev_model_weight,
-                    updated_model_state=updated_global_state_dict,
-                    test_accuracy=(
-                        evaluation_results.get('acc')
-                        if evaluation_results is not None else None
-                    ),
-                )
+                try:
+                    self.expert_activity_diagnostics.record_round(
+                        round_index=epoch + 1,
+                        client_ids=client_result_ids,
+                        client_expert_stats=client_expert_stats,
+                        client_layer_stats=client_layer_stats,
+                        local_deltas=local_deltas,
+                        local_loss_dicts=local_loss_dicts,
+                        momentum_before=momentum_before,
+                        server=self.server,
+                        current_lr=current_lr,
+                        round_seconds=time.time() - round_started,
+                        previous_model_state=prev_model_weight,
+                        updated_model_state=updated_global_state_dict,
+                        test_accuracy=(
+                            evaluation_results.get('acc')
+                            if evaluation_results is not None else None
+                        ),
+                    )
+                except Exception:
+                    logger.exception(
+                        'Disabling optional expert diagnostics after round-record failure'
+                    )
+                    try:
+                        self.expert_activity_diagnostics.close()
+                    finally:
+                        self.expert_activity_diagnostics = None
 
             if (self.args.save_freq > 0 and (epoch + 1) % self.args.save_freq == 0) or (epoch + 1 == self.args.trainer.global_rounds):
                 self.save_model(epoch=epoch)
@@ -372,7 +399,10 @@ class Trainer():
             terminate_processes(task_queues, processes)
 
         if self.expert_activity_diagnostics is not None:
-            self.expert_activity_diagnostics.close()
+            try:
+                self.expert_activity_diagnostics.close()
+            except Exception:
+                logger.exception('Failed to close expert diagnostic CSV files')
 
         return
 
