@@ -47,7 +47,7 @@ class ExpertActivityCollectorTest(unittest.TestCase):
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
         optimizer.zero_grad()
         (output["logit"].sum() + output["aux_loss"]).backward()
-        activity.record_gradients(model)
+        activity.record_gradients()
         optimizer.step()
         activity.finish_step()
         active = activity.close()
