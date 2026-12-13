@@ -93,3 +93,27 @@ and (if enabled) a table joining each functional probe with mean expert metrics.
 `pair_class_js_cos_pearson` is a within-round association across valid client
 pairs (requires at least three pairs and variation); pair observations are not
 independent. Report it descriptively only.
+
+## Lightweight pure classification-gradient probe
+
+Independent of extended diagnostics, enable using
+`server.expert_cls_grad_log_interval=50 server.expert_cls_grad_batches=5`.
+The lightweight script below enables it by default:
+```bash
+bash scripts/run_expert_cls_grad.sh 0 equal all_tokens
+bash scripts/run_expert_cls_grad.sh 1 active all_tokens
+```
+Use `cls` as the third argument to test the original classifier instead.
+Set `AUX_WEIGHT=0.0` before the command to disable load balancing.
+
+The probe samples the first five local batches per selected client on round 1,
+every 50th round and the final round. It measures unweighted cross-entropy
+gradients with `torch.autograd.grad` on the existing graph (no extra forward,
+no writes to parameter gradients); AMP gradients are unscaled. It commits
+only successful optimizer steps. There is one `ExpertClsGrad` log line per
+final-layer expert/client on each sampled round. The lines report routed
+token and CLS counts/gate masses, mean per-batch FFN/head CE-gradient L2
+norms, and valid and nonzero batch counts for each. Unused trainable gradients
+are zero, frozen/nonfinite groups are unavailable (excluded from the mean).
+These are sampled statistics, not full-round averages; CE excludes both
+load-balancing and proximal loss. No gradient vectors are saved.
