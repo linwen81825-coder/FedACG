@@ -117,6 +117,14 @@ class ExpertActivityDiagnostics:
         return torch.cat(tensors) if tensors else torch.zeros(0, dtype=torch.float32)
 
     @staticmethod
+    def _state_norm(state_dict, keys):
+        squared_norm = None
+        for key in keys:
+            term = state_dict[key].detach().float().pow(2).sum()
+            squared_norm = term if squared_norm is None else squared_norm + term
+        return math.sqrt(float(squared_norm.item())) if squared_norm is not None else 0.0
+
+    @staticmethod
     def _norm(vector):
         return float(torch.linalg.vector_norm(vector).item())
 
@@ -309,8 +317,6 @@ class ExpertActivityDiagnostics:
         if momentum_before is None:
             raise ValueError("Pre-aggregation momentum snapshot is required")
 
-        expert_vectors = {}
-        expert_client_metrics = {}
         expert_round_rows = []
         client_expert_rows = []
         client_layer_rows = []
@@ -333,7 +339,6 @@ class ExpertActivityDiagnostics:
                 for i in range(count)
             ]
             mean_vector = torch.stack(vectors, dim=0).mean(dim=0)
-            expert_vectors[expert_name] = vectors
             mean_cosines = [self._cosine(vector, mean_vector) for vector in vectors]
             valid_mean_cosines = [value for value in mean_cosines if value is not None]
             pairwise_mean, pairwise_conflict = self._pairwise_metrics(vectors)
@@ -365,16 +370,9 @@ class ExpertActivityDiagnostics:
                 active_clients += int(token_count > 0)
 
                 client_layer_token_count = sum(
-                    int(client_expert_stats[i].get(
-                        f"{layer_name}.experts.{expert_index}", {}
-                    ).get("token_count", 0))
-                    for expert_index in range(
-                        max(
-                            int(name.rsplit(".experts.", 1)[1])
-                            for name in self.expert_groups
-                            if name.startswith(layer_name + ".experts.")
-                        ) + 1
-                    )
+                    int(client_expert_stats[i].get(name, {}).get("token_count", 0))
+                    for name in self.expert_groups
+                    if name.startswith(layer_name + ".experts.")
                 )
                 vector = vectors[i]
                 momentum_cosine = self._cosine(vector, momentum)
@@ -461,9 +459,15 @@ class ExpertActivityDiagnostics:
                     total_gate_mass / total_tokens if total_tokens else 0.0
                 ),
                 "mean_router_probability": (
-                    sum(float(client_expert_stats[i].get(expert_name, {}).get(
-                        "mean_router_probability", 0.0
-                    )) for i in range(count)) / count
+                    sum(float(client_expert_stats[i].get(
+                        expert_name, {}
+                    ).get("router_prob_mass", 0.0)) for i in range(count))
+                    / max(
+                        sum(int(client_layer_stats[i].get(
+                            layer_name, {}
+                        ).get("token_positions", 0)) for i in range(count)),
+                        1,
+                    )
                 ),
                 "active_clients": active_clients,
                 "participating_clients": count,
@@ -513,19 +517,22 @@ class ExpertActivityDiagnostics:
                 ),
             })
 
-            expert_client_metrics[expert_name] = {
-                "pairwise_conflict_rate": pairwise_conflict,
-                "momentum_cosine": momentum_metrics["momentum_update_cosine"],
-            }
-
-        for layer_name, keys in self.router_groups.items():
+            for layer_name, keys in self.router_groups.items():
             momentum = momentum_before["routers"][layer_name]
             global_update = self._flatten_state(server.global_delta, keys)
             beta = float(server._momentum_coefficient(sorted(keys)[0]))
             momentum_metrics = self._momentum_metrics(momentum, global_update, beta)
+            router_client_vectors = [
+                self._flatten_client_delta(local_deltas, keys, i)
+                for i in range(count)
+            ]
+            router_mean_vector = torch.stack(router_client_vectors, dim=0).mean(dim=0)
+
             for i, client_id in enumerate(client_ids):
                 stats = client_layer_stats[i].get(layer_name, {})
-                vector = self._flatten_client_delta(local_deltas, keys, i)
+                vector = router_client_vectors[i]
+                router_momentum_cosine = self._cosine(vector, momentum)
+                router_mean_cosine = self._cosine(vector, router_mean_vector)
                 client_layer_rows.append({
                     "round": int(round_index),
                     "client_id": int(client_id),
@@ -542,40 +549,19 @@ class ExpertActivityDiagnostics:
                     "router_update_norm": self._norm(vector),
                     "router_momentum_norm": momentum_metrics["momentum_norm"],
                     "router_momentum_cosine": (
-                        "" if self._cosine(vector, momentum) is None
-                        else self._cosine(vector, momentum)
+                        "" if router_momentum_cosine is None else router_momentum_cosine
                     ),
                     "router_delta_mean_cosine": (
-                        "" if self._cosine(
-                            vector,
-                            torch.stack([
-                                self._flatten_client_delta(local_deltas, keys, j)
-                                for j in range(count)
-                            ]).mean(dim=0)
-                        ) is None else self._cosine(
-                            vector,
-                            torch.stack([
-                                self._flatten_client_delta(local_deltas, keys, j)
-                                for j in range(count)
-                            ]).mean(dim=0)
-                        )
+                        "" if router_mean_cosine is None else router_mean_cosine
                     ),
                 })
 
-        expert_delta_squared = sum(
-            float(server.global_delta[key].detach().float().pow(2).sum().item())
-            for keys in self.expert_groups.values() for key in keys
-        )
         all_expert_keys = set(
             key for keys in self.expert_groups.values() for key in keys
         )
-        shared_delta_squared = sum(
-            float(value.detach().float().pow(2).sum().item())
-            for key, value in server.global_delta.items()
-            if key not in all_expert_keys
-        )
-        expert_delta_norm = math.sqrt(expert_delta_squared)
-        shared_delta_norm = math.sqrt(shared_delta_squared)
+        shared_keys = set(server.global_delta) - all_expert_keys
+        expert_delta_norm = self._state_norm(server.global_delta, all_expert_keys)
+        shared_delta_norm = self._state_norm(server.global_delta, shared_keys)
 
         loss_values = []
         for values in local_loss_dicts.values():
