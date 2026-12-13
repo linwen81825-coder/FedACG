@@ -18,6 +18,7 @@ from servers.build import SERVER_REGISTRY
 from servers.expert_momentum import ExpertMomentum
 from servers.expert_consensus import ExpertConsensus
 from servers.expert_semantic_bias import ExpertSemanticBias
+from servers.expert_semantic_unmix import ExpertSemanticUnmix
 from models.expert_parameters import switch_expert_parameter_keys, switch_expert_parameter_groups
 import logging
 
@@ -49,12 +50,17 @@ class ServerM(Server):
         self.active_expert_aggregation = aggregation == 'active'
         self.semantic_bias_enabled = bool(args.server.get('expert_semantic_bias', False))
         self.semantic_bias = None
-        if self.semantic_bias_enabled and (aggregation not in ('equal', 'active') or
+        self.semantic_unmix_enabled = bool(args.server.get('expert_semantic_unmix', False))
+        self.semantic_unmix = None
+        if self.semantic_bias_enabled and self.semantic_unmix_enabled:
+            raise ValueError('Enable either semantic bias or semantic unmix, not both')
+        self.semantic_metadata_enabled = self.semantic_bias_enabled or self.semantic_unmix_enabled
+        if self.semantic_metadata_enabled and (aggregation not in ('equal', 'active') or
                 self.expert_momentum_mode != 'fixed' or not args.server.get('FedACG') or
                 not args.server.momentum > 0):
-            raise ValueError('Semantic bias requires equal/active aggregation and fixed FedACG momentum')
-        if self.semantic_bias_enabled and getattr(args, 'load_model_path', False):
-            raise ValueError('Semantic bias history is not checkpointed; start a fresh run')
+            raise ValueError('Semantic aggregation requires equal/active aggregation and fixed FedACG momentum')
+        if self.semantic_metadata_enabled and getattr(args, 'load_model_path', False):
+            raise ValueError('Semantic history is not checkpointed; start a fresh run')
         self.expert_groups = {}
         if self.active_expert_aggregation and (
             self.expert_momentum_mode != 'fixed' or
@@ -87,6 +93,8 @@ class ServerM(Server):
     def set_momentum(self, model):
         if self.semantic_bias_enabled:
             self.semantic_bias = ExpertSemanticBias(model, self.args.server, self.args.trainer.global_rounds)
+        if self.semantic_unmix_enabled:
+            self.semantic_unmix = ExpertSemanticUnmix(model, self.args.server, self.args.trainer.global_rounds)
         if self.active_expert_aggregation:
             self.expert_groups = switch_expert_parameter_groups(model)
             logger.info('Active expert FedACG: experts=%d shared_beta=%.4f',
@@ -202,10 +210,11 @@ class ServerM(Server):
                   client_active_experts=None, previous_model_dict=None,
                   client_class_mass=None, round_index=0):
         corrections = {}
-        if self.semantic_bias_enabled:
+        if self.semantic_metadata_enabled:
             if self.active_expert_aggregation and client_active_experts is None:
                 raise ValueError('Active semantic aggregation requires dispatch masks')
-            corrections = self.semantic_bias.corrections(
+            semantic = self.semantic_unmix if self.semantic_unmix_enabled else self.semantic_bias
+            corrections = semantic.corrections(
                 local_deltas, client_class_mass, len(client_ids),
                 masks=client_active_experts if self.active_expert_aggregation else None,
                 round_index=round_index)
