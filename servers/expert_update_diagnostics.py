@@ -175,6 +175,7 @@ def geometry(keys, local_deltas, history, beta, active, class_counts=None):
 class ExpertUpdateDiagnostics:
     def __init__(self, model, output_dir, group_interval=10):
         self.groups = switch_expert_parameter_groups(model)
+        self.expert_classifier_pooling = getattr(model, "expert_classifier_pooling", "cls")
         self.output_dir = Path(output_dir)
         self.group_interval = int(group_interval)
         if self.group_interval < 0:
@@ -232,12 +233,13 @@ class ExpertUpdateDiagnostics:
                                                               [d.get(name, {}).get("class_counts", []) for d in details])}))
             if self.group_interval and (round_index == 1 or round_index % self.group_interval == 0 or final_round):
                 for part, subkeys in parameter_subgroups(name, keys).items():
-                    # Independent heads are actually trained by routed CLS tokens.
-                    mask = [d.get(name, {}).get('cls_count', 0) > 0 for d in details] if part == 'head' else active
+                    # Use the token population that actually reaches the head.
+                    cls_head = part == 'head' and self.expert_classifier_pooling == 'cls'
+                    mask = [d.get(name, {}).get('cls_count', 0) > 0 for d in details] if cls_head else active
                     subrows.append((subkeys, {**common, 'parameter_group': part,
                                     'active_clients': sum(mask),
                                     **geometry(subkeys, local_deltas, server.global_momentum, beta, mask,
-                                               [d.get(name, {}).get("cls_class_counts" if part == "head" else "class_counts", []) for d in details])}))
+                                               [d.get(name, {}).get("cls_class_counts" if cls_head else "class_counts", []) for d in details])}))
         return rows, subrows
 
     @torch.no_grad()
