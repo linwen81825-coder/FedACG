@@ -104,10 +104,8 @@ class ExpertActivityDiagnostics:
                     for parameter_name, _ in module.router.named_parameters()
                 )
 
-        self._handles = {}
         self._writers = {}
         self._files = {}
-        self._round_count = 0
         self.client_profiles = {}
         self.inactive_rounds = {name: 0 for name in self.expert_groups}
 
@@ -288,7 +286,6 @@ class ExpertActivityDiagnostics:
                    for value in targets]
 
         class_ids = sorted(set(targets))
-        class_names = getattr(train_dataset, "classes", None)
         allowed_classes = (
             set(int(value) for value in subset_classes)
             if subset_classes is not None else None
@@ -708,7 +705,6 @@ class ExpertActivityDiagnostics:
         self._write_rows("client_round.csv", self.CLIENT_ROUND_FIELDS, client_round_rows)
         self._write_rows("round_summary.csv", self.ROUND_FIELDS, [round_row])
 
-        self._round_count += 1
         if (
             round_index % self.interval == 0
             or (self.total_rounds is not None and round_index == self.total_rounds)
