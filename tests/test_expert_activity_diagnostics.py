@@ -189,7 +189,7 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
 
         self.assertEqual(len(client_rows), 2 * len(self.groups))
         self.assertEqual(len(expert_rows), len(self.groups))
-        self.assertEqual(len(layer_rows), 2 * len(self.server.global_delta) * 0 + 2)
+        self.assertEqual(len(layer_rows), 2)
         self.assertEqual(len(round_rows), 1)
 
         expert1_row = next(row for row in expert_rows if row["expert_name"] == expert1)
