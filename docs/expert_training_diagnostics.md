@@ -58,7 +58,7 @@ One row per global round. Contains participating-client count, learning rate, lo
 
 ### `expert_round.csv`
 
-One row per expert per global round. Contains total routed-token exposure, CLS/Patch dispatch counts, gate mass, active-client fraction, gradient norms, global expert update norm, historical momentum norm, momentum/update cosine, signed projection ratio, norm ratio, and client-update conflict statistics.
+One row per expert per global round. Contains total routed-token exposure, CLS/Patch dispatch counts, gate mass, active-client fraction, gradient norms, aggregated expert innovation norm relative to the lookahead broadcast, historical momentum norm, momentum/innovation cosine, signed projection ratio, norm ratio, and client-update conflict statistics.
 
 ### `client_expert.csv`
 
