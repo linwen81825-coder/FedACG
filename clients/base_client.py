@@ -175,6 +175,8 @@ class Client():
                     if active_aggregation or activity_diagnostics else None)
         self.active_experts = frozenset()
         self.expert_token_counts = {}
+        self.expert_routing_stats = {}
+        self.layer_routing_stats = {}
 
         for local_epoch in range(self.args.trainer.local_epochs):
             end = time.time()
@@ -198,6 +200,8 @@ class Client():
                     scaler.unscale_(self.optimizer)
                     if diagnostics is not None:
                         diagnostics.record_gradients(self.model)
+                    if activity is not None and activity_diagnostics:
+                        activity.record_gradients(self.model)
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), 10)
                     # A decrease in AMP scale signals a skipped optimizer step.
                     # Only count routed experts when the local step succeeds.
@@ -221,6 +225,9 @@ class Client():
         if activity is not None:
             self.active_experts = activity.close()
             self.expert_token_counts = dict(activity.token_counts)
+            if activity_diagnostics:
+                self.expert_routing_stats = activity.expert_stats
+                self.layer_routing_stats = activity.layer_stats
 
         self.model.to('cpu')
         self.global_model.to('cpu')
