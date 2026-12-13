@@ -130,7 +130,7 @@ def main():
         "mean_active_client_fraction", "mean_cls_exposure",
         "mean_patch_exposure", "mean_gate_mass",
         "mean_grad_norm", "mean_ffn_grad_norm", "mean_head_grad_norm",
-        "mean_global_update_norm", "mean_momentum_norm",
+        "mean_aggregated_innovation_norm", "mean_momentum_norm",
         "mean_momentum_update_cosine", "negative_momentum_cosine_fraction",
         "mean_momentum_projection_ratio", "mean_momentum_update_norm_ratio",
         "mean_pairwise_cosine", "mean_pairwise_conflict_rate",
@@ -155,7 +155,7 @@ def main():
             "mean_grad_norm": fmt(mean(vals("mean_grad_norm"))),
             "mean_ffn_grad_norm": fmt(mean(vals("mean_ffn_grad_norm"))),
             "mean_head_grad_norm": fmt(mean(vals("mean_head_grad_norm"))),
-            "mean_global_update_norm": fmt(mean(vals("global_update_norm"))),
+            "mean_global_update_norm": fmt(mean(vals("aggregated_innovation_norm"))),
             "mean_momentum_norm": fmt(mean(vals("momentum_norm"))),
             "mean_momentum_update_cosine": fmt(mean(cosines)),
             "negative_momentum_cosine_fraction": fmt(
