@@ -6,11 +6,15 @@ Top-2 sparse-MoE variant requested for the FedACG CIFAR-10 experiment.
 """
 import math
 
+import logging
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from models.build import ENCODER_REGISTRY
+
+logger = logging.getLogger(__name__)
 
 
 class PatchEmbedding(nn.Module):
@@ -126,9 +130,15 @@ class TopKMoE(nn.Module):
         # Optional observational callback used only by the diagnostics collector.
         # It receives detached routing tensors and cannot affect the forward graph.
         if self._diagnostic_callback is not None:
-            self._diagnostic_callback(
-                topk_indices.detach(), topk_gates.detach(), router_probs.detach()
-            )
+            try:
+                self._diagnostic_callback(
+                    topk_indices.detach(), topk_gates.detach(), router_probs.detach()
+                )
+            except Exception:
+                # Diagnostics must never make a valid training forward fail.
+                # Disable only the failing observer; routing remains untouched.
+                logger.exception("Disabling failed TopKMoE diagnostic callback")
+                self._diagnostic_callback = None
 
         flat_tokens = tokens.reshape(-1, embed_dim)
         flat_indices = topk_indices.reshape(-1, self.top_k)
