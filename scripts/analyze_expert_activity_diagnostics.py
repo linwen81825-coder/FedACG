@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
-"""Analyze the association between expert routing exposure and momentum quality.
+"""Describe associations between expert routing exposure and update/momentum metrics.
 
-Example:
-  python scripts/analyze_expert_activity_diagnostics.py \
-    checkpoints/CIFAR10/dirichlet0.1/<experiment>/expert_activity_diagnostics.csv
-
-The report separates pooled same-round associations, within-expert temporal
-associations, and lagged associations (exposure at t-1 vs momentum metric at t).
-Correlations are descriptive, not causal.
+Input is diagnostics/expert_round.csv. All reported correlations are descriptive,
+not causal. Pooled and lagged rows are not independent observations.
 """
 import argparse
 import csv
@@ -16,18 +11,31 @@ from collections import defaultdict
 from pathlib import Path
 
 
-ACTIVITY_METRICS = ("token_exposure_ratio", "active_client_fraction")
+ACTIVITY_METRICS = (
+    "token_exposure_ratio",
+    "active_client_fraction",
+    "mean_active_optimizer_steps",
+    "mean_selected_gate",
+    "mean_router_probability",
+    "update_client_fraction",
+)
 MOMENTUM_METRICS = (
     "momentum_update_cosine",
     "momentum_projection_ratio",
     "momentum_update_norm_ratio",
+    "momentum_parallel_energy_ratio",
+    "momentum_perpendicular_energy_ratio",
+    "pairwise_conflict_rate",
+    "mean_client_to_mean_cosine",
+    "history_consensus_step_cosine",
+    "history_consensus_relative_difference",
 )
 OUTPUT_FIELDS = (
     "analysis_scope",
     "moe_layer",
     "expert",
     "activity_metric",
-    "momentum_metric",
+    "outcome_metric",
     "n",
     "pearson_r",
     "spearman_rho",
@@ -64,27 +72,36 @@ def pearson(x, y):
         return None
     mean_x = sum(x) / n
     mean_y = sum(y) / n
-    dx = [v - mean_x for v in x]
-    dy = [v - mean_y for v in y]
-    denom = math.sqrt(sum(v * v for v in dx) * sum(v * v for v in dy))
-    if denom <= 1e-15:
+    dx = [value - mean_x for value in x]
+    dy = [value - mean_y for value in y]
+    denominator = math.sqrt(
+        sum(value * value for value in dx)
+        * sum(value * value for value in dy)
+    )
+    if denominator <= 1e-15:
         return None
-    return sum(a * b for a, b in zip(dx, dy)) / denom
+    return sum(a * b for a, b in zip(dx, dy)) / denominator
 
 
 def correlation(x, y):
     pairs = [
-        (number(a), number(b))
-        for a, b in zip(x, y)
+        (number(left), number(right))
+        for left, right in zip(x, y)
     ]
-    pairs = [(a, b) for a, b in pairs if a is not None and b is not None]
+    pairs = [
+        (left, right)
+        for left, right in pairs
+        if left is not None and right is not None
+    ]
     if len(pairs) < 3:
         return len(pairs), None, None
-    xs = [a for a, _ in pairs]
-    ys = [b for _, b in pairs]
-    p = pearson(xs, ys)
-    s = pearson(average_ranks(xs), average_ranks(ys))
-    return len(pairs), p, s
+    xs = [left for left, _ in pairs]
+    ys = [right for _, right in pairs]
+    return (
+        len(pairs),
+        pearson(xs, ys),
+        pearson(average_ranks(xs), average_ranks(ys)),
+    )
 
 
 def fmt(value):
@@ -93,12 +110,16 @@ def fmt(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("csv_path", type=Path, help="expert_activity_diagnostics.csv")
+    parser.add_argument(
+        "csv_path",
+        type=Path,
+        help="path to diagnostics/expert_round.csv",
+    )
     parser.add_argument(
         "--output",
         type=Path,
         default=None,
-        help="output summary CSV (default: expert_activity_correlation.csv beside input)",
+        help="output CSV (default: expert_activity_correlations.csv beside input)",
     )
     args = parser.parse_args()
 
@@ -106,6 +127,17 @@ def main():
         rows = list(csv.DictReader(handle))
     if not rows:
         raise SystemExit(f"No diagnostic rows found in {args.csv_path}")
+
+    required = {
+        "round", "moe_layer", "expert_name",
+        *ACTIVITY_METRICS, *MOMENTUM_METRICS,
+    }
+    missing = sorted(required - set(rows[0]))
+    if missing:
+        raise SystemExit(
+            "Input is not the comprehensive expert_round.csv; missing columns: "
+            + ", ".join(missing)
+        )
 
     by_layer = defaultdict(list)
     by_expert = defaultdict(list)
@@ -116,8 +148,8 @@ def main():
 
     report = []
 
-    def add(scope, layer, expert, activity, momentum, pairs):
-        n, p, s = correlation(
+    def add(scope, layer, expert, activity, outcome, pairs):
+        n, pearson_r, spearman_rho = correlation(
             [pair[0] for pair in pairs],
             [pair[1] for pair in pairs],
         )
@@ -126,60 +158,87 @@ def main():
             "moe_layer": layer,
             "expert": expert,
             "activity_metric": activity,
-            "momentum_metric": momentum,
+            "outcome_metric": outcome,
             "n": n,
-            "pearson_r": fmt(p),
-            "spearman_rho": fmt(s),
+            "pearson_r": fmt(pearson_r),
+            "spearman_rho": fmt(spearman_rho),
         })
 
     for layer, layer_rows in sorted(by_layer.items()):
-        layer_rows.sort(key=lambda row: (row["round_num"], row["expert_name"]))
+        layer_rows.sort(
+            key=lambda row: (row["round_num"], row["expert_name"])
+        )
+        round_groups = defaultdict(list)
+        for row in layer_rows:
+            round_groups[row["round_num"]].append(row)
 
         for activity in ACTIVITY_METRICS:
-            for momentum in MOMENTUM_METRICS:
-                # Pooled contemporaneous association, within a MoE layer.
-                pairs = [
-                    (row.get(activity), row.get(momentum))
-                    for row in layer_rows
-                ]
-                add("pooled_same_round", layer, "ALL", activity, momentum, pairs)
+            for outcome in MOMENTUM_METRICS:
+                # Pooled expert-round association within a MoE layer.
+                add(
+                    "pooled_same_round",
+                    layer,
+                    "ALL",
+                    activity,
+                    outcome,
+                    [(row.get(activity), row.get(outcome)) for row in layer_rows],
+                )
 
-                # Lagged association: exposure at t-1 against momentum quality at t.
+                # Exposure at t-1 against the same expert's outcome at t.
                 lagged = []
-                for (expert_layer, expert), expert_rows in by_expert.items():
+                for (expert_layer, expert_name), expert_rows in by_expert.items():
                     if expert_layer != layer:
                         continue
-                    ordered = sorted(expert_rows, key=lambda row: row["round_num"])
+                    ordered = sorted(
+                        expert_rows, key=lambda row: row["round_num"]
+                    )
                     previous = None
                     for row in ordered:
-                        if previous is not None and row["round_num"] == previous["round_num"] + 1:
-                            lagged.append((previous.get(activity), row.get(momentum)))
+                        if (
+                            previous is not None
+                            and row["round_num"] == previous["round_num"] + 1
+                        ):
+                            lagged.append((
+                                previous.get(activity),
+                                row.get(outcome),
+                            ))
                         previous = row
-                add("lag1_exposure_to_momentum", layer, "ALL", activity, momentum, lagged)
+                add(
+                    "lag1_exposure_to_outcome",
+                    layer,
+                    "ALL",
+                    activity,
+                    outcome,
+                    lagged,
+                )
 
-                # Time-series association for each individual expert.
-                for (expert_layer, expert), expert_rows in sorted(by_expert.items()):
+                # Within-expert time-series association.
+                for (expert_layer, expert_name), expert_rows in sorted(
+                    by_expert.items()
+                ):
                     if expert_layer != layer:
                         continue
+                    ordered = sorted(
+                        expert_rows, key=lambda row: row["round_num"]
+                    )
                     add(
                         "per_expert_time_series",
                         layer,
-                        expert,
+                        expert_name,
                         activity,
-                        momentum,
-                        [(row.get(activity), row.get(momentum)) for row in expert_rows],
+                        outcome,
+                        [
+                            (row.get(activity), row.get(outcome))
+                            for row in ordered
+                        ],
                     )
 
-                # Cross-sectional association among experts at each round;
-                # summarize the round-wise Spearman coefficients.
-                round_groups = defaultdict(list)
-                for row in layer_rows:
-                    round_groups[row["round_num"]].append(row)
+                # Cross-sectional Spearman correlation among experts per round.
                 round_rhos = []
                 for round_rows in round_groups.values():
                     n, _, rho = correlation(
                         [row.get(activity) for row in round_rows],
-                        [row.get(momentum) for row in round_rows],
+                        [row.get(outcome) for row in round_rows],
                     )
                     if n >= 3 and rho is not None:
                         round_rhos.append(rho)
@@ -188,15 +247,18 @@ def main():
                     "moe_layer": layer,
                     "expert": "MEAN_ROUNDS",
                     "activity_metric": activity,
-                    "momentum_metric": momentum,
+                    "outcome_metric": outcome,
                     "n": len(round_rhos),
                     "pearson_r": "",
                     "spearman_rho": fmt(
-                        sum(round_rhos) / len(round_rhos) if round_rhos else None
+                        sum(round_rhos) / len(round_rhos)
+                        if round_rhos else None
                     ),
                 })
 
-    output = args.output or args.csv_path.with_name("expert_activity_correlation.csv")
+    output = args.output or args.csv_path.with_name(
+        "expert_activity_correlations.csv"
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=OUTPUT_FIELDS)
@@ -207,12 +269,12 @@ def main():
     print(f"MoE layers: {len(by_layer)} | experts: {len(by_expert)}")
     print(f"Correlation report: {output}")
     print("Interpretation:")
-    print("  cosine > 0: historical momentum and current update point in similar directions")
-    print("  projection ratio > 0: historical momentum reinforces the current update direction")
-    print("  projection ratio < 0: historical momentum opposes the current update direction")
-    print("  norm ratio: magnitude of beta*momentum relative to the current update")
-    print("  lag1: previous-round exposure vs current-round momentum metric")
-    print("Correlations are descriptive; do not interpret them as causal effects.")
+    print("  momentum cosine: alignment of pre-round momentum and current innovation")
+    print("  projection ratio: signed contribution of beta*m along the current innovation")
+    print("  norm ratio: magnitude of beta*m relative to the current innovation")
+    print("  pairwise conflict: fraction of client-update pairs with negative cosine")
+    print("  lag-1: previous-round exposure vs the same expert's current outcome")
+    print("Correlations are descriptive; pooled/lagged rows are not independent samples.")
 
 
 if __name__ == "__main__":
