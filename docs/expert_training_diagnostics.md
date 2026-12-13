@@ -54,11 +54,11 @@ One row per client. Contains sample count, per-class sample counts, number of re
 
 ### `round_summary.csv`
 
-One row per global round. Contains participating-client count, learning rate, local loss mean/std/min/max, test accuracy when evaluation runs, global expert/shared update norms, their ratio, average expert momentum cosine, average client-pair conflict rate, and round duration.
+One row per global round. Contains participating-client count, learning rate, local loss mean/std/min/max, test accuracy when evaluation runs, aggregated expert/shared innovation norms relative to the FedACG-lookahead broadcast model, actual expert/shared server parameter-step norms measured from the pre-lookahead global model, their ratios, average expert momentum cosine, average client-pair conflict rate, and round duration.
 
 ### `expert_round.csv`
 
-One row per expert per global round. Contains total routed-token exposure, CLS/Patch dispatch counts, gate mass, active-client fraction, gradient norms, aggregated expert innovation norm relative to the lookahead broadcast, historical momentum norm, momentum/innovation cosine, signed projection ratio, norm ratio, and client-update conflict statistics.
+One row per expert per global round. Contains total routed-token exposure, CLS/Patch dispatch counts, gate mass, active-client fraction, gradient norms, aggregated expert innovation norm relative to the lookahead broadcast, actual server-step norm from the pre-lookahead model, historical momentum norm, momentum/innovation cosine, signed projection ratio, norm ratio, and client-update conflict statistics.
 
 ### `client_expert.csv`
 
@@ -91,7 +91,7 @@ The analysis creates:
 - `client_summary.csv`: per-client local-loss statistics and label-profile summaries;
 - `diagnostic_report.md`: concise experiment summary.
 
-Correlations are descriptive, not causal. Pooled correlations can be confounded by training time and layer identity. Inspect per-expert and per-client traces and repeat promising findings across seeds before using them to motivate a new aggregation rule.
+Aggregated innovations are client deltas measured from the FedACG-lookahead model; they are not the complete global parameter displacement. Actual server-step norms separately measure the change from the pre-lookahead global model and therefore include the lookahead contribution. Correlations are descriptive, not causal. Pooled correlations can be confounded by training time and layer identity. Inspect per-expert and per-client traces and repeat promising findings across seeds before using them to motivate a new aggregation rule.
 
 ## Tests
 
