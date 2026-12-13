@@ -442,6 +442,17 @@ class ExpertActivityDiagnostics:
             writer.writeheader()
             writer.writerows(profile_rows)
 
+    def should_record_round(self, round_index):
+        """Whether this round should emit detailed diagnostic rows."""
+        return (
+            int(round_index) == 1
+            or int(round_index) % self.interval == 0
+            or (
+                self.total_rounds is not None
+                and int(round_index) == self.total_rounds
+            )
+        )
+
     def record_round(self, round_index, client_ids, client_expert_stats,
                      client_layer_stats, local_deltas, local_loss_dicts,
                      momentum_before, server, current_lr, round_seconds,
@@ -449,12 +460,13 @@ class ExpertActivityDiagnostics:
                      test_accuracy=None):
         """Record one completed round; all client arrays use result-arrival order."""
         count = len(client_ids)
+        should_record = self.should_record_round(round_index)
         if count == 0:
             raise ValueError("Cannot diagnose a round with no participating clients")
         if len(client_expert_stats) != count or len(client_layer_stats) != count:
             raise ValueError("Client diagnostic records must align with client update order")
-        if momentum_before is None:
-            raise ValueError("Pre-aggregation momentum snapshot is required")
+        if should_record and momentum_before is None:
+            raise ValueError("Pre-aggregation momentum snapshot is required on sampled rounds")
 
         # Track inactivity across every round, even when detailed rows are
         # sampled sparsely. This keeps consecutive_inactive_rounds exact.
@@ -475,11 +487,6 @@ class ExpertActivityDiagnostics:
             else:
                 self.inactive_rounds[expert_name] = 0
 
-        should_record = (
-            round_index == 1
-            or round_index % self.interval == 0
-            or (self.total_rounds is not None and round_index == self.total_rounds)
-        )
         if not should_record:
             return
 
