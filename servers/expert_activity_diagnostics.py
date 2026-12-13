@@ -312,7 +312,15 @@ class ExpertActivityDiagnostics:
         self.client_profiles = {
             int(row["client_id"]): row for row in profile_rows
         }
-        self._write_rows("client_data_profile.csv", profile_fields, profile_rows)
+        # Close this one-time file immediately: Trainer.local_update is spawned
+        # with multiprocessing after initialization, so no live file handle
+        # may be retained on the Trainer diagnostics object at that point.
+        with (self.output_dir / "client_data_profile.csv").open(
+            "w", newline="", encoding="utf-8"
+        ) as handle:
+            writer = csv.DictWriter(handle, fieldnames=profile_fields)
+            writer.writeheader()
+            writer.writerows(profile_rows)
 
     def record_round(self, round_index, client_ids, client_expert_stats,
                      client_layer_stats, local_deltas, local_loss_dicts,
