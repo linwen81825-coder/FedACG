@@ -185,11 +185,13 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
             client_rows = read_rows("client_expert.csv")
             expert_rows = read_rows("expert_round.csv")
             layer_rows = read_rows("client_layer.csv")
+            client_round_rows = read_rows("client_round.csv")
             round_rows = read_rows("round_summary.csv")
 
         self.assertEqual(len(client_rows), 2 * len(self.groups))
         self.assertEqual(len(expert_rows), len(self.groups))
         self.assertEqual(len(layer_rows), 2)
+        self.assertEqual(len(client_round_rows), 2)
         self.assertEqual(len(round_rows), 1)
 
         expert1_row = next(row for row in expert_rows if row["expert_name"] == expert1)
