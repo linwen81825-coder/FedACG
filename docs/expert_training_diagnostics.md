@@ -1,0 +1,97 @@
+# Expert Training Diagnostics for Federated Switch-MoE
+
+## Objective and invariants
+
+This run is a diagnostic baseline, not a new aggregation method. It observes the existing FedACG + Switch Transformer training path and must not change:
+
+- FedACG lookahead or server momentum update;
+- equal-weight aggregation of client model updates;
+- local SGD, learning-rate schedule, clipping, AMP, or losses;
+- model architecture, router decisions, or dataset partition;
+- client participation rate.
+
+The diagnostics callback receives detached routing tensors. Per-batch routing and gradient statistics are committed only after a successful optimizer step. Client update vectors are computed relative to the exact lookahead model broadcast to the client.
+
+## Fixed experiment configuration
+
+The run script preserves the existing participation setting:
+
+- `trainer.num_clients=100`
+- `trainer.participation_rate=0.05`
+- effective participants per round: `max(int(100 * 0.05), 1) = 5`
+- CIFAR-10, Dirichlet `alpha=0.1`, balanced partition
+- 1000 global rounds, 5 local epochs, batch size 50
+- local learning rate 0.01, decay 0.995
+- FedACG momentum 0.85, fixed expert momentum, equal aggregation
+- Switch Transformer, expert classifier enabled, four experts, Top-2 routing
+- Switch auxiliary loss 0.01, seed 0
+
+The run script uses the dataset path `/home/lw/Project/dataset`. Change only `dataset.path` if the dataset is stored elsewhere. Do not change `trainer.participation_rate=0.05` for this diagnostic reproduction.
+
+## Run
+
+From the repository root:
+
+```bash
+bash scripts/run_expert_activity_diagnostics.sh 0
+```
+
+The optional argument selects the visible GPU. The script writes the normal training log under `logs/`. Diagnostic outputs are saved under:
+
+`checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085/diagnostics/`
+
+The diagnostic interval controls console summaries only. CSV files are written every global round.
+
+## Output files
+
+### `run_config.json`
+
+Resolved Hydra configuration, Git commit, total/client/expert/router parameter counts, configured participation rate, and effective clients per round.
+
+### `client_data_profile.csv`
+
+One row per client. Contains sample count, per-class sample counts, number of represented classes, label entropy, normalized label entropy, and maximum class fraction. It is derived from the existing partition; it does not resample or modify client data.
+
+### `round_summary.csv`
+
+One row per global round. Contains participating-client count, learning rate, local loss mean/std/min/max, test accuracy when evaluation runs, global expert/shared update norms, their ratio, average expert momentum cosine, average client-pair conflict rate, and round duration.
+
+### `expert_round.csv`
+
+One row per expert per global round. Contains total routed-token exposure, CLS/Patch dispatch counts, gate mass, active-client fraction, gradient norms, global expert update norm, historical momentum norm, momentum/update cosine, signed projection ratio, norm ratio, and client-update conflict statistics.
+
+### `client_expert.csv`
+
+One row per participating client, expert, and round. Contains the client ID, routed-token counts, CLS/Patch counts, client-local exposure ratios, gate statistics, router probability, average pre-clipping expert/FFN/classifier-head gradient norms, expert/FFN/head local update norms, cosine to pre-round historical momentum, and cosine to the mean client update.
+
+The classifier-head gradient is recorded separately because the expert classifier uses selected CLS-token expert outputs, while the FFN processes both CLS and Patch tokens.
+
+### `client_layer.csv`
+
+One row per participating client, MoE layer, and round. Contains router entropy, load CV, router-importance CV, router gradient norm, router update norm, and router-update alignment with historical momentum and the mean client router update.
+
+## Analyze
+
+After training:
+
+```bash
+python scripts/analyze_expert_training_diagnostics.py \
+  checkpoints/CIFAR10/dirichlet0.1/FedACG_Switch_aux001_expertClassifier_FullDiagnostics_beta085/diagnostics
+```
+
+The analysis creates:
+
+- `expert_summary.csv`: per-expert averages and conflict statistics;
+- `layer_summary.csv`: per-layer router behavior;
+- `client_heterogeneity.csv`: descriptive associations between client label heterogeneity and client-expert behavior;
+- `diagnostic_report.md`: concise experiment summary.
+
+Correlations are descriptive, not causal. Pooled correlations can be confounded by training time and layer identity. Inspect per-expert and per-client traces and repeat promising findings across seeds before using them to motivate a new aggregation rule.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -p 'test_expert_activity_diagnostics.py'
+```
+
+The tests cover Top-2 dispatch counts, CLS/Patch separation, gate mass, gradient collection, per-client update conflicts, CSV schemas, and the configured five-client participation count.
