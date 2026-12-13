@@ -50,6 +50,14 @@ class ExpertActivityDiagnostics:
         "server_step_momentum_cosine", "momentum_norm", "momentum_beta",
         "momentum_update_cosine", "momentum_projection_ratio",
         "momentum_update_norm_ratio",
+        "momentum_correction_parallel_norm",
+        "momentum_correction_perpendicular_norm",
+        "momentum_correction_parallel_fraction",
+        "momentum_correction_perpendicular_fraction",
+        "momentum_correction_perpendicular_update_ratio",
+        "consensus_replacement_step_norm",
+        "history_consensus_step_cosine",
+        "history_consensus_step_relative_difference",
         "mean_client_update_norm", "std_client_update_norm",
         "mean_client_to_mean_cosine", "pairwise_cosine_mean",
         "pairwise_conflict_rate",
@@ -178,6 +186,74 @@ class ExpertActivityDiagnostics:
             "momentum_update_cosine": cosine,
             "momentum_projection_ratio": projection if math.isfinite(projection) else None,
             "momentum_update_norm_ratio": ratio if math.isfinite(ratio) else None,
+        }
+
+    @classmethod
+    def _momentum_direction_metrics(cls, momentum, update, beta, server_step):
+        """Decompose historical momentum against this round's client consensus.
+
+        The consensus counterfactual keeps the historical momentum magnitude
+        but replaces its direction with the current-round mean update. This
+        isolates directional information carried by history from a mere
+        change in momentum magnitude. All vectors are expert-parameter vectors
+        measured relative to the same FedACG-lookahead broadcast model.
+        """
+        momentum_norm = cls._norm(momentum)
+        update_norm = cls._norm(update)
+        if update_norm <= cls.EPS:
+            return {
+                "momentum_correction_parallel_norm": None,
+                "momentum_correction_perpendicular_norm": None,
+                "momentum_correction_parallel_fraction": None,
+                "momentum_correction_perpendicular_fraction": None,
+                "momentum_correction_perpendicular_update_ratio": None,
+                "consensus_replacement_step_norm": None,
+                "history_consensus_step_cosine": None,
+                "history_consensus_step_relative_difference": None,
+            }
+
+        if momentum_norm <= cls.EPS:
+            parallel_norm = 0.0
+            perpendicular_norm = 0.0
+            parallel_fraction = None
+            perpendicular_fraction = None
+            consensus_momentum = torch.zeros_like(update)
+        else:
+            coefficient = float(torch.dot(momentum, update).item()) / (
+                update_norm * update_norm
+            )
+            parallel = coefficient * update
+            perpendicular = momentum - parallel
+            parallel_norm = cls._norm(parallel)
+            perpendicular_norm = cls._norm(perpendicular)
+            parallel_fraction = min(1.0, max(0.0, parallel_norm / momentum_norm))
+            perpendicular_fraction = min(
+                1.0, max(0.0, perpendicular_norm / momentum_norm)
+            )
+            consensus_momentum = (momentum_norm / update_norm) * update
+
+        correction_scale = abs(float(beta))
+        consensus_step = update + float(beta) * consensus_momentum
+        consensus_step_norm = cls._norm(consensus_step)
+        step_cosine = cls._cosine(server_step, consensus_step)
+        step_relative_difference = cls._norm(
+            server_step - consensus_step
+        ) / (consensus_step_norm + cls.EPS)
+
+        return {
+            "momentum_correction_parallel_norm": correction_scale * parallel_norm,
+            "momentum_correction_perpendicular_norm": correction_scale * perpendicular_norm,
+            "momentum_correction_parallel_fraction": parallel_fraction,
+            "momentum_correction_perpendicular_fraction": perpendicular_fraction,
+            "momentum_correction_perpendicular_update_ratio": (
+                correction_scale * perpendicular_norm / (update_norm + cls.EPS)
+            ),
+            "consensus_replacement_step_norm": consensus_step_norm,
+            "history_consensus_step_cosine": step_cosine,
+            "history_consensus_step_relative_difference": (
+                step_relative_difference
+                if math.isfinite(step_relative_difference) else None
+            ),
         }
 
     @staticmethod
@@ -410,6 +486,9 @@ class ExpertActivityDiagnostics:
             server_step_momentum_cosine = self._cosine(
                 server_step_vector, momentum
             )
+            direction_metrics = self._momentum_direction_metrics(
+                momentum, global_update, beta, server_step_vector
+            )
 
             client_update_norms = [self._norm(vector) for vector in vectors]
             client_gradient_norms = []
@@ -570,6 +649,38 @@ class ExpertActivityDiagnostics:
                 "momentum_update_norm_ratio": (
                     "" if momentum_metrics["momentum_update_norm_ratio"] is None
                     else momentum_metrics["momentum_update_norm_ratio"]
+                ),
+                "momentum_correction_parallel_norm": (
+                    "" if direction_metrics["momentum_correction_parallel_norm"] is None
+                    else direction_metrics["momentum_correction_parallel_norm"]
+                ),
+                "momentum_correction_perpendicular_norm": (
+                    "" if direction_metrics["momentum_correction_perpendicular_norm"] is None
+                    else direction_metrics["momentum_correction_perpendicular_norm"]
+                ),
+                "momentum_correction_parallel_fraction": (
+                    "" if direction_metrics["momentum_correction_parallel_fraction"] is None
+                    else direction_metrics["momentum_correction_parallel_fraction"]
+                ),
+                "momentum_correction_perpendicular_fraction": (
+                    "" if direction_metrics["momentum_correction_perpendicular_fraction"] is None
+                    else direction_metrics["momentum_correction_perpendicular_fraction"]
+                ),
+                "momentum_correction_perpendicular_update_ratio": (
+                    "" if direction_metrics["momentum_correction_perpendicular_update_ratio"] is None
+                    else direction_metrics["momentum_correction_perpendicular_update_ratio"]
+                ),
+                "consensus_replacement_step_norm": (
+                    "" if direction_metrics["consensus_replacement_step_norm"] is None
+                    else direction_metrics["consensus_replacement_step_norm"]
+                ),
+                "history_consensus_step_cosine": (
+                    "" if direction_metrics["history_consensus_step_cosine"] is None
+                    else direction_metrics["history_consensus_step_cosine"]
+                ),
+                "history_consensus_step_relative_difference": (
+                    "" if direction_metrics["history_consensus_step_relative_difference"] is None
+                    else direction_metrics["history_consensus_step_relative_difference"]
                 ),
                 "mean_client_update_norm": (
                     sum(client_update_norms) / count if client_update_norms else 0.0
