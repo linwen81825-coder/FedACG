@@ -8,6 +8,7 @@ import csv
 import json
 import logging
 import math
+import platform
 import subprocess
 from collections import Counter
 from pathlib import Path
@@ -234,9 +235,19 @@ class ExpertActivityDiagnostics:
                 ["git", "rev-parse", "HEAD"],
                 capture_output=True, text=True, check=False,
             ).stdout.strip() or None
+            git_branch = subprocess.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True, text=True, check=False,
+            ).stdout.strip() or None
         except Exception:
             git_commit = None
+            git_branch = None
 
+        gpu_names = (
+            [torch.cuda.get_device_name(index)
+             for index in range(torch.cuda.device_count())]
+            if torch.cuda.is_available() else []
+        )
         parameter_counts = {
             name: sum(parameter.numel() for parameter in module.parameters())
             for name, module in self.model.named_modules()
@@ -254,6 +265,11 @@ class ExpertActivityDiagnostics:
 
         metadata = {
             "git_commit": git_commit,
+            "git_branch": git_branch,
+            "python_version": platform.python_version(),
+            "torch_version": torch.__version__,
+            "cuda_version": torch.version.cuda,
+            "gpu_names": gpu_names,
             "num_clients": int(num_clients),
             "participation_rate": float(participation_rate),
             "effective_clients_per_round": max(
