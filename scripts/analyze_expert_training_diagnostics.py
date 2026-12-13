@@ -127,8 +127,8 @@ def main():
     expert_fields = [
         "moe_layer", "expert_id", "expert_name", "rounds",
         "mean_token_exposure", "std_token_exposure",
-        "mean_active_client_fraction", "mean_cls_exposure",
-        "mean_patch_exposure", "mean_gate_mass",
+        "mean_active_client_fraction", "max_consecutive_inactive_rounds",
+        "mean_cls_exposure", "mean_patch_exposure", "mean_gate_mass",
         "mean_grad_norm", "mean_ffn_grad_norm", "mean_head_grad_norm",
         "mean_aggregated_innovation_norm", "mean_server_step_norm",
         "mean_server_step_momentum_cosine", "mean_momentum_norm",
@@ -150,6 +150,10 @@ def main():
             "mean_token_exposure": fmt(mean(vals("token_exposure_ratio"))),
             "std_token_exposure": fmt(std(vals("token_exposure_ratio"))),
             "mean_active_client_fraction": fmt(mean(vals("active_client_fraction"))),
+            "max_consecutive_inactive_rounds": max(
+                [int(number(row.get("consecutive_inactive_rounds")) or 0) for row in rows],
+                default=0,
+            ),
             "mean_cls_exposure": fmt(mean(vals("cls_exposure_ratio"))),
             "mean_patch_exposure": fmt(mean(vals("patch_exposure_ratio"))),
             "mean_gate_mass": fmt(mean(vals("gate_mass"))),
