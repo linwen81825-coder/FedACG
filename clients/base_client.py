@@ -171,10 +171,22 @@ class Client():
 
         active_aggregation = self.args.server.get('expert_aggregation', 'equal') == 'active'
         activity_diagnostics = int(self.args.server.get('expert_activity_log_interval', 0)) > 0
-        activity = (
-            ExpertActivity(self.model, collect_diagnostics=activity_diagnostics)
-            if active_aggregation or activity_diagnostics else None
-        )
+        activity = None
+        if active_aggregation or activity_diagnostics:
+            try:
+                activity = ExpertActivity(
+                    self.model, collect_diagnostics=activity_diagnostics
+                )
+            except Exception:
+                if active_aggregation:
+                    raise
+                logger.exception(
+                    "[C%d] Disabling failed observational expert diagnostics",
+                    self.client_index,
+                )
+        collect_activity_gradients = activity_diagnostics and activity is not None
+        activity_gradient_error_logged = False
+
         self.active_experts = frozenset()
         self.expert_token_counts = {}
         self.expert_routing_stats = {}
@@ -202,8 +214,18 @@ class Client():
                     scaler.unscale_(self.optimizer)
                     if diagnostics is not None:
                         diagnostics.record_gradients(self.model)
-                    if activity is not None and activity_diagnostics:
-                        activity.record_gradients()
+                    if collect_activity_gradients:
+                        try:
+                            activity.record_gradients()
+                        except Exception:
+                            collect_activity_gradients = False
+                            if not activity_gradient_error_logged:
+                                logger.exception(
+                                    "[C%d] Expert gradient diagnostics failed; "
+                                    "continuing the optimizer step",
+                                    self.client_index,
+                                )
+                                activity_gradient_error_logged = True
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), 10)
                     # A decrease in AMP scale signals a skipped optimizer step.
                     # Only count routed experts when the local step succeeds.
@@ -225,11 +247,24 @@ class Client():
         logger.info(f"[C{self.client_index}] End. Time: {end-start:.2f}s, Loss: {loss_meter.avg:.3f}")
 
         if activity is not None:
-            self.active_experts = activity.close()
-            self.expert_token_counts = dict(activity.token_counts)
-            if activity_diagnostics:
-                self.expert_routing_stats = activity.expert_stats
-                self.layer_routing_stats = activity.layer_stats
+            try:
+                self.active_experts = activity.close()
+                self.expert_token_counts = dict(activity.token_counts)
+                if activity_diagnostics:
+                    self.expert_routing_stats = activity.expert_stats
+                    self.layer_routing_stats = activity.layer_stats
+            except Exception:
+                if active_aggregation:
+                    raise
+                logger.exception(
+                    "[C%d] Expert diagnostic finalization failed; "
+                    "returning the trained model without diagnostic records",
+                    self.client_index,
+                )
+                self.active_experts = frozenset()
+                self.expert_token_counts = {}
+                self.expert_routing_stats = {}
+                self.layer_routing_stats = {}
 
         self.model.to('cpu')
         self.global_model.to('cpu')
