@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # coding: utf-8
 import copy
+from contextlib import nullcontext
 import time
 
 import matplotlib.pyplot as plt
@@ -21,6 +22,7 @@ logger = logging.getLogger(__name__)
 from clients.build import CLIENT_REGISTRY
 from models.expert_parameters import switch_expert_parameter_keys
 from clients.expert_activity import ExpertActivity
+from clients.expert_cls_grad import ExpertClassificationGradProbe
 from clients.expert_lr import expert_optimizer_params, ExpertLRDiagnostics, validate_expert_lr_options
 
 
@@ -176,6 +178,14 @@ class Client():
         self.active_experts = frozenset()
         self.expert_token_counts = {}
         self.expert_routing_details = {}
+        cls_interval = int(self.args.server.get('expert_cls_grad_log_interval', 0))
+        cls_batches = int(self.args.server.get('expert_cls_grad_batches', 5))
+        if cls_interval < 0 or cls_batches < 1:
+            raise ValueError("expert_cls_grad_log_interval must be nonnegative and expert_cls_grad_batches positive")
+        cls_probe = None
+        if cls_interval and (global_epoch == 0 or (global_epoch + 1) % cls_interval == 0
+                             or global_epoch + 1 == self.args.trainer.global_rounds):
+            cls_probe = ExpertClassificationGradProbe(self.model, cls_batches)
 
         for local_epoch in range(self.args.trainer.local_epochs):
             end = time.time()
@@ -187,12 +197,24 @@ class Client():
                 if activity is not None:
                     activity.begin_batch(labels)
 
-                with autocast(enabled=self.args.use_amp):
-                    losses = self._algorithm(images, labels)
-                    # for loss_key in losses:
-                    #     if loss_key not in self.weights.keys():
-                    #         self.weights[loss_key] = 0
-                    loss = sum([self.weights[loss_key]*losses[loss_key] for loss_key in losses])
+                sample_cls = cls_probe is not None and cls_probe.should_sample
+                with cls_probe.capture_routing() if sample_cls else nullcontext():
+                    with autocast(enabled=self.args.use_amp):
+                        losses = self._algorithm(images, labels)
+                        # for loss_key in losses:
+                        #     if loss_key not in self.weights.keys():
+                        #         self.weights[loss_key] = 0
+                        loss = sum([self.weights[loss_key]*losses[loss_key] for loss_key in losses])
+
+                cls_sample = None
+                if sample_cls:
+                    try:
+                        # Scale only to avoid AMP underflow, then unscale the
+                        # returned gradients. Do not call backward on CE alone.
+                        cls_sample = cls_probe.measure(
+                            scaler.scale(losses["cls"]), scaler.get_scale())
+                    except (RuntimeError, ValueError) as exc:
+                        logger.warning("ExpertClsGrad sample unavailable: %s", exc)
 
                 try:
                     scaler.scale(loss).backward()
@@ -202,11 +224,14 @@ class Client():
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), 10)
                     # A decrease in AMP scale signals a skipped optimizer step.
                     # Only count routed experts when the local step succeeds.
-                    previous_scale = scaler.get_scale() if activity is not None else None
+                    previous_scale = scaler.get_scale() if activity is not None or cls_sample is not None else None
                     scaler.step(self.optimizer)
                     scaler.update()
-                    if activity is not None and scaler.get_scale() >= previous_scale:
-                        activity.finish_step()
+                    if previous_scale is not None and scaler.get_scale() >= previous_scale:
+                        if activity is not None:
+                            activity.finish_step()
+                        if cls_sample is not None:
+                            cls_probe.commit(cls_sample)
 
                 except Exception as e:
                     print(e)
@@ -223,6 +248,9 @@ class Client():
             self.active_experts = activity.close()
             self.expert_token_counts = dict(activity.token_counts)
             self.expert_routing_details = activity.details
+
+        if cls_probe is not None:
+            cls_probe.log(global_epoch + 1, self.client_index)
 
         self.model.to('cpu')
         self.global_model.to('cpu')
