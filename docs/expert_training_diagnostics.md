@@ -110,7 +110,7 @@ For the full 1000-round run, remove the `_5round_probe` suffix from the diagnost
 
 The analysis creates:
 
-- `expert_summary.csv`: per-expert averages and conflict statistics;
+- `expert_summary.csv`: per-expert exposure, gradient, update and conflict summaries, including absolute/relative parallel-perpendicular momentum components and the same-magnitude consensus-direction counterfactual;
 - `layer_summary.csv`: per-layer router behavior;
 - `client_heterogeneity.csv`: descriptive associations between client label heterogeneity and client-expert behavior;
 - `client_summary.csv`: per-client local-loss statistics and label-profile summaries;
@@ -124,4 +124,4 @@ Aggregated innovations are client deltas measured from the FedACG-lookahead mode
 python -m unittest discover -s tests -p 'test_expert_activity_diagnostics.py'
 ```
 
-The tests cover Top-2 dispatch counts, CLS/Patch separation, gate mass, gradient collection, callback-failure isolation, per-client update conflicts, unique CSV schemas, consecutive inactivity tracking, subset-class entropy normalization, spawn-pickleable diagnostics state, and the configured five-client participation count.
+The tests cover Top-2 dispatch counts, CLS/Patch separation, gate mass, gradient collection, callback-failure isolation, parallel/orthogonal historical-momentum direction probes, per-client update conflicts, unique CSV schemas, consecutive inactivity tracking, subset-class entropy normalization, spawn-pickleable diagnostics state, and the configured five-client participation count.
