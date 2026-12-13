@@ -159,7 +159,10 @@ def main():
             "std_token_exposure": fmt(std(vals("token_exposure_ratio"))),
             "mean_active_client_fraction": fmt(mean(vals("active_client_fraction"))),
             "max_consecutive_inactive_rounds": max(
-                [int(number(row.get("consecutive_inactive_rounds")) or 0) for row in rows],
+                [
+                    int(number(row.get("max_consecutive_inactive_rounds")) or 0)
+                    for row in rows
+                ],
                 default=0,
             ),
             "mean_cls_exposure": fmt(mean(vals("cls_exposure_ratio"))),
