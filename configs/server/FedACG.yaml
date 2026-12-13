@@ -17,6 +17,10 @@ expert_momentum_log_interval: 50
 
 # Observational diagnostics only; 0 disables. Does not change aggregation or training.
 expert_activity_log_interval: 0
+# Pure CE gradient probe (final FFN and head only); 0 disables.
+# On round 1, every interval and last round, sample the first N local batches.
+expert_cls_grad_log_interval: 0
+expert_cls_grad_batches: 5
 # Extended observational diagnostics (requires activity diagnostics + fixed momentum + equal/active).
 expert_update_diagnostics: False
 expert_parameter_log_interval: 10
