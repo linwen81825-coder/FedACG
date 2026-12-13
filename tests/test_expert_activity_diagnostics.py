@@ -229,6 +229,10 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
             len(ExpertActivityDiagnostics.EXPERT_ROUND_FIELDS),
             len(set(ExpertActivityDiagnostics.EXPERT_ROUND_FIELDS)),
         )
+        self.assertEqual(
+            set(ExpertActivityDiagnostics.EXPERT_ROUND_FIELDS),
+            set(expert_rows[0]),
+        )
         self.assertEqual(len(layer_rows), 2)
         self.assertEqual(len(client_round_rows), 2)
         self.assertEqual(len(round_rows), 1)
@@ -318,6 +322,35 @@ class ExpertTrainingDiagnosticsTest(unittest.TestCase):
             1.0 / (5.0 ** 0.5),
             places=6,
         )
+
+    def test_unsampled_rounds_still_update_inactivity_counters(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            diagnostics = ExpertActivityDiagnostics(
+                self.model, Path(temp_dir), interval=50, total_rounds=3
+            )
+            stats = [{
+                name: {"token_count": 0}
+                for name in self.groups
+            }]
+            diagnostics.record_round(
+                round_index=2,
+                client_ids=[4],
+                client_expert_stats=stats,
+                client_layer_stats=[{}],
+                local_deltas={},
+                local_loss_dicts={},
+                momentum_before={},
+                server=None,
+                current_lr=0.01,
+                round_seconds=1.0,
+                previous_model_state={},
+                updated_model_state={},
+            )
+            self.assertTrue(all(
+                count == 1 for count in diagnostics.inactive_rounds.values()
+            ))
+            self.assertEqual(list(Path(temp_dir).iterdir()), [])
+            diagnostics.close()
 
     def test_run_metadata_preserves_five_clients_per_round(self):
         class TinyDataset:
