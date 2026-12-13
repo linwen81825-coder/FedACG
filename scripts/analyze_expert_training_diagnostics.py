@@ -134,6 +134,11 @@ def main():
         "mean_server_step_momentum_cosine", "mean_momentum_norm",
         "mean_momentum_update_cosine", "negative_momentum_cosine_fraction",
         "mean_momentum_projection_ratio", "mean_momentum_update_norm_ratio",
+        "mean_momentum_correction_parallel_fraction",
+        "mean_momentum_correction_perpendicular_fraction",
+        "mean_momentum_correction_perpendicular_update_ratio",
+        "mean_history_consensus_step_cosine",
+        "mean_history_consensus_step_relative_difference",
         "mean_pairwise_cosine", "mean_pairwise_conflict_rate",
     ]
     expert_summary = []
@@ -173,6 +178,21 @@ def main():
             ),
             "mean_momentum_projection_ratio": fmt(mean(vals("momentum_projection_ratio"))),
             "mean_momentum_update_norm_ratio": fmt(mean(vals("momentum_update_norm_ratio"))),
+            "mean_momentum_correction_parallel_fraction": fmt(
+                mean(vals("momentum_correction_parallel_fraction"))
+            ),
+            "mean_momentum_correction_perpendicular_fraction": fmt(
+                mean(vals("momentum_correction_perpendicular_fraction"))
+            ),
+            "mean_momentum_correction_perpendicular_update_ratio": fmt(
+                mean(vals("momentum_correction_perpendicular_update_ratio"))
+            ),
+            "mean_history_consensus_step_cosine": fmt(
+                mean(vals("history_consensus_step_cosine"))
+            ),
+            "mean_history_consensus_step_relative_difference": fmt(
+                mean(vals("history_consensus_step_relative_difference"))
+            ),
             "mean_pairwise_cosine": fmt(mean(vals("pairwise_cosine_mean"))),
             "mean_pairwise_conflict_rate": fmt(mean(vals("pairwise_conflict_rate"))),
         })
@@ -297,6 +317,27 @@ def main():
         number(row.get("pairwise_conflict_rate")) for row in expert_rows
     ]
     valid_conflicts = [value for value in all_conflicts if value is not None]
+    perpendicular_fractions = [
+        number(row.get("momentum_correction_perpendicular_fraction"))
+        for row in expert_rows
+    ]
+    valid_perpendicular_fractions = [
+        value for value in perpendicular_fractions if value is not None
+    ]
+    history_consensus_cosines = [
+        number(row.get("history_consensus_step_cosine"))
+        for row in expert_rows
+    ]
+    valid_history_consensus_cosines = [
+        value for value in history_consensus_cosines if value is not None
+    ]
+    history_consensus_differences = [
+        number(row.get("history_consensus_step_relative_difference"))
+        for row in expert_rows
+    ]
+    valid_history_consensus_differences = [
+        value for value in history_consensus_differences if value is not None
+    ]
     expert_step_ratios = [
         number(row.get("expert_to_shared_server_step_ratio"))
         for row in round_rows
@@ -328,6 +369,9 @@ def main():
         f"- Valid expert momentum/update cosine observations: {len(valid_expert_cosines)}",
         f"- Negative cosine fraction: {sum(v < 0 for v in valid_expert_cosines) / len(valid_expert_cosines):.4f}" if valid_expert_cosines else "- Negative cosine fraction: unavailable",
         f"- Mean expert pairwise client conflict rate: {mean(valid_conflicts):.4f}" if valid_conflicts else "- Pairwise conflict rate: unavailable",
+        f"- Mean historical-momentum perpendicular fraction: {mean(valid_perpendicular_fractions):.4f}" if valid_perpendicular_fractions else "- Historical-momentum perpendicular fraction: unavailable",
+        f"- Mean historical-vs-consensus server-step cosine: {mean(valid_history_consensus_cosines):.4f}" if valid_history_consensus_cosines else "- Historical-vs-consensus server-step cosine: unavailable",
+        f"- Mean relative deviation from same-magnitude consensus-direction step: {mean(valid_history_consensus_differences):.4f}" if valid_history_consensus_differences else "- Historical-vs-consensus step deviation: unavailable",
         f"- Mean expert/shared actual server-step norm ratio: {mean(valid_step_ratios):.4f}" if valid_step_ratios else "- Expert/shared server-step ratio: unavailable",
         "",
         "## Generated summaries",
