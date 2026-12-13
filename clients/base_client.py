@@ -201,7 +201,7 @@ class Client():
                     if diagnostics is not None:
                         diagnostics.record_gradients(self.model)
                     if activity is not None and activity_diagnostics:
-                        activity.record_gradients(self.model)
+                        activity.record_gradients()
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), 10)
                     # A decrease in AMP scale signals a skipped optimizer step.
                     # Only count routed experts when the local step succeeds.
