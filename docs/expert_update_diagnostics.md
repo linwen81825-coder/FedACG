@@ -9,7 +9,18 @@ expert momentum, router decisions, or shared parameter updates are changed.
 ```bash
 bash scripts/run_expert_update_diagnostics.sh 0 equal
 bash scripts/run_expert_update_diagnostics.sh 1 active
+# All-token expert classification, otherwise identical experiment:
+bash scripts/run_expert_update_diagnostics.sh 0 equal all_tokens
+bash scripts/run_expert_update_diagnostics.sh 1 active all_tokens
 ```
+
+The optional third argument selects the classifier pooling. Default `cls` is
+the original architecture. `all_tokens` averages the gate-weighted expert-head
+logits across all tokens (including CLS), with identical Top-K routing and
+parameter names/counts. It gives every dispatched token a task-gradient path
+through its expert and head; it does not guarantee nonzero gradients for every
+expert in every batch. The extended head-group diagnostic uses all-token
+activity and class histograms in this mode. CLS routing metrics remain available.
 
 Uses the original CIFAR-10 alpha=0.1, 100 clients, 5 selected per round,
 1000 rounds, 5 local epochs and beta=0.85 experiment. Change the dataset path
@@ -35,8 +46,8 @@ does not change the training dataset.
   cosine statistics, signed parallel/orthogonal components, actual global update norm,
   routed tokens, gate masses, effective exposure/client ratio, class entropy and JS divergences.
 * `expert_parameter_diagnostics.csv`: first, every 10th, and last round; FC1/FC2/head or
-  projection group, same geometry metrics and actual global update norm. Heads use CLS activity
-  for active-only means; FFNs use token activity.
+  projection group, same geometry metrics and actual global update norm. Heads use classifier-pooling activity
+  for active-only means (CLS or all tokens); FFNs use token activity.
 * `expert_functional_diagnostics.csv`: every 50th and last round, A (old expert/old shared),
   B (new expert/old shared), C (old expert/new shared), D (new expert/new shared),
   accuracy in percent and loss; expert gain D-C and shared gain D-B in percentage points.
@@ -55,8 +66,8 @@ Cosine valid-client threshold is norm > 1e-8; unavailable values are blank.
 Uniform geometry always uses all selected clients in either mode, and active-only
 geometry uses only the active cohort; both are recorded side by side. Active-only
 retention is computed in its own cohort. For head subgroups the active-only quantity
-uses CLS activity and is a diagnostic counterfactual (the actual active policy uses
-whole-expert token activity). Actual global update is measured separately. For an
+uses CLS activity in CLS pooling and all-token activity in all-token pooling
+(the actual active policy always uses whole-expert token activity). Actual global update is measured separately. For an
 entirely inactive expert in active mode, lookahead is proposed but not applied and
 server innovation is zero. Retention = norm(mean delta)/mean(norm(delta)).
 Local deltas are lookahead-relative; negative alignment alone is not proof of harmful
