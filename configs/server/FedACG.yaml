@@ -15,7 +15,7 @@ expert_momentum_ema_strength: 0.5
 # Windowed diagnostic summaries for adaptive modes; 0 disables logging.
 expert_momentum_log_interval: 50
 
-# Observational diagnostics only; 0 disables. Does not change aggregation or training.
+# Comprehensive observational diagnostics only; 0 disables. Does not change aggregation or training.
 expert_activity_log_interval: 0
 
 # 2x2 ablation: equal/consensus aggregation and fixed/consensus momentum.
