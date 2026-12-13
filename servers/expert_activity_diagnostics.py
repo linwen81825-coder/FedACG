@@ -53,10 +53,16 @@ class ExpertActivityDiagnostics:
     )
     CLIENT_LAYER_FIELDS = (
         "round", "client_id", "moe_layer", "token_positions",
+        "successful_optimizer_steps",
         "router_entropy", "router_load_cv", "router_importance_cv",
         "router_grad_norm_mean", "router_update_norm",
         "router_momentum_norm", "router_momentum_cosine",
         "router_delta_mean_cosine",
+    )
+    CLIENT_ROUND_FIELDS = (
+        "round", "client_id", "local_loss", "learning_rate",
+        "sample_count", "label_entropy", "normalized_label_entropy",
+        "max_class_fraction",
     )
     ROUND_FIELDS = (
         "round", "participating_clients", "learning_rate",
@@ -97,6 +103,7 @@ class ExpertActivityDiagnostics:
         self._writers = {}
         self._files = {}
         self._round_count = 0
+        self.client_profiles = {}
 
     @staticmethod
     def _flatten_state(state_dict, keys):
@@ -302,6 +309,9 @@ class ExpertActivityDiagnostics:
                 for class_id in class_ids
             })
             profile_rows.append(row)
+        self.client_profiles = {
+            int(row["client_id"]): row for row in profile_rows
+        }
         self._write_rows("client_data_profile.csv", profile_fields, profile_rows)
 
     def record_round(self, round_index, client_ids, client_expert_stats,
@@ -320,6 +330,7 @@ class ExpertActivityDiagnostics:
         expert_round_rows = []
         client_expert_rows = []
         client_layer_rows = []
+        client_round_rows = []
 
         layer_token_totals = {}
         for expert_name in self.expert_groups:
@@ -538,6 +549,9 @@ class ExpertActivityDiagnostics:
                     "client_id": int(client_id),
                     "moe_layer": layer_name,
                     "token_positions": int(stats.get("token_positions", 0)),
+                    "successful_optimizer_steps": int(
+                        stats.get("successful_optimizer_steps", 0)
+                    ),
                     "router_entropy": float(stats.get("router_entropy", 0.0)),
                     "router_load_cv": float(stats.get("router_load_cv", 0.0)),
                     "router_importance_cv": float(
@@ -563,9 +577,33 @@ class ExpertActivityDiagnostics:
         expert_delta_norm = self._state_norm(server.global_delta, all_expert_keys)
         shared_delta_norm = self._state_norm(server.global_delta, shared_keys)
 
-        loss_values = []
-        for values in local_loss_dicts.values():
-            loss_values.extend(float(value) for value in values)
+        primary_loss_values = (
+            next(iter(local_loss_dicts.values()))
+            if local_loss_dicts else []
+        )
+        for i, client_id in enumerate(client_ids):
+            profile = self.client_profiles.get(int(client_id), {})
+            client_round_rows.append({
+                "round": int(round_index),
+                "client_id": int(client_id),
+                "local_loss": (
+                    float(primary_loss_values[i])
+                    if i < len(primary_loss_values) else ""
+                ),
+                "learning_rate": float(current_lr),
+                "sample_count": int(profile.get("sample_count", 0)),
+                "label_entropy": profile.get("label_entropy", ""),
+                "normalized_label_entropy": profile.get(
+                    "normalized_label_entropy", ""
+                ),
+                "max_class_fraction": profile.get("max_class_fraction", ""),
+            })
+
+        loss_values = [
+            float(value)
+            for values in local_loss_dicts.values()
+            for value in values
+        ]
         if loss_values:
             loss_tensor = torch.tensor(loss_values, dtype=torch.float64)
             loss_mean = float(loss_tensor.mean().item())
@@ -611,6 +649,7 @@ class ExpertActivityDiagnostics:
         self._write_rows("client_expert.csv", self.CLIENT_EXPERT_FIELDS, client_expert_rows)
         self._write_rows("expert_round.csv", self.EXPERT_ROUND_FIELDS, expert_round_rows)
         self._write_rows("client_layer.csv", self.CLIENT_LAYER_FIELDS, client_layer_rows)
+        self._write_rows("client_round.csv", self.CLIENT_ROUND_FIELDS, client_round_rows)
         self._write_rows("round_summary.csv", self.ROUND_FIELDS, [round_row])
 
         self._round_count += 1
