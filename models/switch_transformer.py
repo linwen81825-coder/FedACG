@@ -108,8 +108,11 @@ class TopKMoE(nn.Module):
                     for ffn in self.experts
                 ])
 
-    def forward(self, tokens, logit_detach=False, l2_norm=False):
+    def forward(self, tokens, logit_detach=False, l2_norm=False, token_mask=None):
         batch_size, num_tokens, embed_dim = tokens.shape
+        if token_mask is not None:
+            if token_mask.shape != tokens.shape[:2] or token_mask.dtype != torch.bool:
+                raise ValueError("token_mask must be a boolean [batch, tokens] tensor")
 
         router_logits = self.router(tokens)
         router_probs = F.softmax(router_logits, dim=-1)
@@ -122,11 +125,16 @@ class TopKMoE(nn.Module):
         topk_gates = F.softmax(topk_logits, dim=-1)
         observer = getattr(self, "semantic_route_observer", None)
         if self.training and observer is not None:
-            observer(topk_indices.detach(), topk_gates.detach())
+            # Keep the existing observer signature. Padded routes carry
+            # exactly zero semantic mass and cannot affect the histogram.
+            observed_gates = (topk_gates if token_mask is None else
+                              topk_gates.masked_fill(~token_mask.unsqueeze(-1), 0))
+            observer(topk_indices.detach(), observed_gates.detach())
 
         flat_tokens = tokens.reshape(-1, embed_dim)
         flat_indices = topk_indices.reshape(-1, self.top_k)
         flat_gates = topk_gates.reshape(-1, self.top_k)
+        flat_valid = token_mask.reshape(-1, 1) if token_mask is not None else None
 
         # Attention context may be FP16/BF16 under AMP, while softmax
         # routing gates are FP32. Accumulate in the promoted dtype.
@@ -141,7 +149,10 @@ class TopKMoE(nn.Module):
         # Dispatch each token to each of its selected experts and combine
         # the two expert outputs using the normalized routing weights.
         for expert_id, expert in enumerate(self.experts):
-            token_indices, gate_slots = torch.where(flat_indices == expert_id)
+            selected = flat_indices == expert_id
+            if flat_valid is not None:
+                selected = selected & flat_valid
+            token_indices, gate_slots = torch.where(selected)
 
             if token_indices.numel() == 0:
                 continue
@@ -178,11 +189,19 @@ class TopKMoE(nn.Module):
             topk_indices, num_classes=self.num_experts
         ).to(dtype=router_probs.dtype)
 
-        expert_load = (
-            selected_mask.sum(dim=2) / float(self.top_k)
-        ).mean(dim=(0, 1))
-
-        router_importance = router_probs.mean(dim=(0, 1))
+        if token_mask is None:
+            # Preserve the original image path exactly.
+            expert_load = (
+                selected_mask.sum(dim=2) / float(self.top_k)
+            ).mean(dim=(0, 1))
+            router_importance = router_probs.mean(dim=(0, 1))
+        else:
+            # Normalize only over actual dispatched tokens (including CLS).
+            valid = token_mask.unsqueeze(-1).to(router_probs.dtype)
+            count = token_mask.sum().clamp_min(1).to(router_probs.dtype)
+            expert_load = ((selected_mask.sum(dim=2) / float(self.top_k)) *
+                           valid).sum(dim=(0, 1)) / count
+            router_importance = (router_probs * valid).sum(dim=(0, 1)) / count
 
         aux_loss = self.num_experts * torch.sum(
             expert_load * router_importance
@@ -211,21 +230,27 @@ class ExpertOutputAttention(nn.Module):
             projection_only=True,
         )
 
-    def forward(self, tokens):
+    def forward(self, tokens, token_mask=None):
         batch, length, dim = tokens.shape
         qkv = self.qkv(tokens).reshape(batch, length, 3, self.num_heads,
                                       self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
         dropout = self.attn_dropout if self.training else 0.0
+        # SDPA boolean mask: True means the key is valid (opposite of
+        # MultiheadAttention's key_padding_mask convention).
+        key_mask = token_mask[:, None, None, :] if token_mask is not None else None
         if hasattr(F, "scaled_dot_product_attention"):
-            context = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout)
+            context = F.scaled_dot_product_attention(q, k, v, attn_mask=key_mask,
+                                                      dropout_p=dropout)
         else:
             scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            if key_mask is not None:
+                scores = scores.masked_fill(~key_mask, float("-inf"))
             weights = F.dropout(F.softmax(scores, dim=-1), p=dropout,
                                 training=self.training)
             context = weights @ v
         context = context.transpose(1, 2).reshape(batch, length, dim)
-        return self.output_moe(context)
+        return self.output_moe(context, token_mask=token_mask)
 
 
 class SwitchTransformerBlock(nn.Module):
@@ -277,20 +302,22 @@ class SwitchTransformerBlock(nn.Module):
         )
         self.moe_dropout = nn.Dropout(dropout)
 
-    def forward(self, tokens, logit_detach=False, l2_norm=False):
+    def forward(self, tokens, logit_detach=False, l2_norm=False, token_mask=None):
         normalized = self.norm1(tokens)
         if self.expert_attention_output:
-            attention_out, attention_aux = self.attention(normalized)
+            attention_out, attention_aux = self.attention(normalized, token_mask=token_mask)
         else:
             attention_out, _ = self.attention(
                 normalized,
                 normalized,
                 normalized,
                 need_weights=False,
+                key_padding_mask=None if token_mask is None else ~token_mask,
             )
         tokens = tokens + self.attention_dropout(attention_out)
 
-        moe_result = self.moe(self.norm2(tokens), logit_detach, l2_norm)
+        moe_result = self.moe(self.norm2(tokens), logit_detach, l2_norm,
+                              token_mask=token_mask)
         moe_out, aux_loss = moe_result[:2]
         if self.expert_attention_output:
             # Same aux coefficient: average over the two routers per block.
@@ -300,6 +327,8 @@ class SwitchTransformerBlock(nn.Module):
         if self.moe_output_scale != 1.0:
             moe_branch = moe_branch * self.moe_output_scale
         tokens = tokens + moe_branch
+        if token_mask is not None:
+            tokens = tokens.masked_fill(~token_mask.unsqueeze(-1), 0)
 
         if self.expert_num_classes is not None:
             return tokens, aux_loss, moe_result[2]
@@ -345,21 +374,7 @@ class SwitchTransformer(nn.Module):
         self.expert_classifier = expert_classifier
         self.num_classes = num_classes
 
-        self.patch_embed = PatchEmbedding(
-            patch_size=patch_size,
-            embed_dim=embed_dim,
-        )
-
-        self.cls_token = nn.Parameter(
-            torch.zeros(1, 1, embed_dim)
-        )
-        self.pos_embed = nn.Parameter(
-            torch.zeros(
-                1, base_grid_size * base_grid_size + 1, embed_dim
-            )
-        )
-        nn.init.normal_(self.cls_token, std=0.02)
-        nn.init.normal_(self.pos_embed, std=0.02)
+        self._init_embeddings(patch_size, base_grid_size, embed_dim)
 
         self.position_dropout = nn.Dropout(dropout)
 
@@ -385,6 +400,13 @@ class SwitchTransformer(nn.Module):
 
         # Keep the layer count/output keys expected by the FedACG client.
         self.num_layers = depth + 2
+
+    def _init_embeddings(self, patch_size, base_grid_size, embed_dim):
+        self.patch_embed = PatchEmbedding(patch_size=patch_size, embed_dim=embed_dim)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, base_grid_size * base_grid_size + 1, embed_dim))
+        nn.init.normal_(self.cls_token, std=0.02)
+        nn.init.normal_(self.pos_embed, std=0.02)
 
     def _get_position_embedding(self, grid_h, grid_w):
         cls_position = self.pos_embed[:, :1, :]
@@ -426,16 +448,21 @@ class SwitchTransformer(nn.Module):
             tokens + position_embedding
         )
 
+        return self._forward_tokens(tokens)
+
+    def _forward_tokens(self, tokens, token_mask=None):
+        # Both modalities use the same blocks, router, experts and classifier.
         results = {"layer0": tokens}
         auxiliary_losses = []
 
         for block_index, block in enumerate(self.blocks):
             if self.expert_classifier and block_index == self.depth - 1:
                 tokens, aux_loss, expert_logits = block(
-                    tokens, self.logit_detach, self.l2_norm
+                    tokens, self.logit_detach, self.l2_norm,
+                    token_mask=token_mask,
                 )
             else:
-                tokens, aux_loss = block(tokens)
+                tokens, aux_loss = block(tokens, token_mask=token_mask)
             auxiliary_losses.append(aux_loss)
             results["layer{}".format(block_index + 1)] = tokens
 

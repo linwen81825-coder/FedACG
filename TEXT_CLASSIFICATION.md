@@ -1,0 +1,98 @@
+# Text classification with the existing FedACG Switch Transformer
+
+This branch extends the vision model in place with a separate text input embedding.
+The original vision configuration, Top-2 expert modules, expert classification
+heads, expert parameter grouping, FedAvg, FedACG, and semantic regression all
+remain shared. Text examples provide a padded integer token tensor and a class
+label through the original training/evaluation interface.
+
+## Local datasets
+
+The text loader uses local files (no automatic network download). It supports:
+
+| Hydra dataset | Classes | Example folder under DATA_PATH |
+| --- | ---: | --- |
+| `ag_news` | 4 | `ag_news/` |
+| `dbpedia_14` | 14 | `dbpedia_14/` |
+| `yelp_review_full` | 5 | `yelp_review_full/` |
+
+Place the official `train.csv` and `test.csv` in that folder. The usual
+headerless CSV format is class number followed by text fields (e.g. title and
+description); headered CSV with `label` and `text`/`title`/`content` columns
+is also supported. Alternatively provide local `train-*.parquet` and
+`test-*.parquet` shards in the folder or its `data/` directory.
+Parquet uses the optional `pyarrow` dependency. Set `DATA_PATH` to either the
+parent folder or the specific dataset folder. Existing aliases such as
+`dbpedia_csv` are accepted.
+
+The loader infers 0-based or 1-based labels from the training split and applies
+that offset to both splits. Override `dataset.label_base=0` or `1` only if
+necessary. Keep the same dataset files and order across compared runs.
+
+A deterministic lowercase word/punctuation tokenizer builds one shared
+frequency vocabulary from **training text only** (16,000 IDs including
+PAD=0, UNK=1). The test set is encoded with the training vocabulary and
+does not contribute to it. This is simulated-FL preprocessing: a globally
+constructed train vocabulary assumes access to training text for preprocessing;
+it is not a private cross-client vocabulary protocol. No pretrained weights
+or tokenizer downloads are used. Document the preprocessing assumption in
+the paper. For a strict data-private deployment use a fixed public vocabulary.
+
+The maximum sequence length is 128 including the model's own CLS token.
+The last 127 input positions include real tokens and right-padding as needed.
+Padding keys are masked in attention, padding is excluded from expert dispatch
+and load balancing, and its routing mass is zero for semantic statistics.
+The final MoE still uses the same CLS-only semantic statistics and
+gate-weighted independent expert classifiers as the vision model.
+
+## Runs
+
+From the repository root, use the same virtual environment as FedACG:
+
+```bash
+export DATA_PATH=/home/lw/Project/dataset
+
+bash scripts/run_text_classification.sh proposed dbpedia_14 0
+bash scripts/run_text_classification.sh fedavg dbpedia_14 1
+bash scripts/run_text_classification.sh equal dbpedia_14 2
+```
+
+Substitute `ag_news` or `yelp_review_full` for the dataset. The default
+configuration matches the original reference: 100 clients, 5% participation,
+Dirichlet 0.1 balanced, 1000 rounds, five local epochs, batch 50, SGD LR 0.01,
+LR decay 0.995, auxiliary 0.01, seed 0; model 4 layers, 4 experts/layer,
+Top-2, hidden 256, eight heads, expert hidden 512, scratch. Proposed uses
+FedACG momentum 0.85, semantic strength 1.0, cap 0.5, decay 0.95,
+ridge 0.001, warmup 10 and scope all. FedAvg uses no server momentum or
+proximal loss, but the same model and auxiliary loss. Equal uses standard
+FedACG with semantic correction disabled and is the direct ablation of
+Proposed.
+
+Logs are stored under `logs/TextSwitch_*.log`. Checkpoints use the existing
+FedACG path convention. Run the two methods for the same dataset only after
+the first has produced its client split; the original split writer is not
+concurrency-safe. Re-create partitions if the underlying record order changes.
+
+For a short smoke run, e.g. on a prepared AG News dataset:
+
+```bash
+ROUNDS=2 EPOCHS=1 BATCH=16 MAX_LENGTH=32 VOCAB_SIZE=1000 \
+  DATA_PATH=/home/lw/Project/dataset \
+  bash scripts/run_text_classification.sh proposed ag_news 0
+```
+
+The smoke settings are only for validation, not a comparable formal run.
+The original Trainer creates two model copies per client; check CPU memory
+for 100 clients, especially with larger vocabularies or longer corpora.
+Use identical data/architecture/batch settings for all compared methods.
+Text and image models are separate initializations; do not load image checkpoints
+into the text model.
+
+## Tests
+
+```bash
+python tests/test_text_corpus.py
+PYTHONPATH=. python -m unittest discover -s tests -p 'test_text_switch_transformer.py'
+PYTHONPATH=. python -m unittest discover -s tests -p 'test_semantic_integration.py'
+PYTHONPATH=. python -m unittest discover -s tests -p 'test_moe_output_scale.py'
+```

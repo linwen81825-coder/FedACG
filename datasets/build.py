@@ -5,6 +5,8 @@ from torchvision.transforms import ToTensor, Normalize, CenterCrop
 import yaml
 import torch
 
+from datasets.text import TEXT_DATASETS, build_text_datasets
+
 DATASET_REGISTRY = Registry("DATASET")
 DATASET_REGISTRY.__doc__ = """
 Registry for datasets
@@ -49,6 +51,9 @@ def get_transform(args, train, config):
 
 
 def build_dataset(args, train=True):
+    if args.dataset.name in TEXT_DATASETS:
+        split = "train" if train else "test"
+        return build_text_datasets(args, splits=(split,))[split]
     if args.verbose and train == True:
         print(DATASET_REGISTRY)
 
@@ -63,6 +68,8 @@ def build_dataset(args, train=True):
 
 
 def build_datasets(args):
+    if args.dataset.name in TEXT_DATASETS:
+        return build_text_datasets(args)
     train_dataset = build_dataset(args, train=True)
     test_dataset = build_dataset(args, train=False)
     

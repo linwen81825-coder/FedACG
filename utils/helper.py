@@ -36,6 +36,12 @@ def check_data_distribution(dataloader,class_num:int=10,default_dist:torch.tenso
 def get_numclasses(args,trainset = None):
     if args.dataset.name in ['CIFAR10', "MNIST"]:
         num_classes=10
+    elif args.dataset.name == "AGNews":
+        num_classes=4
+    elif args.dataset.name == "DBpedia14":
+        num_classes=14
+    elif args.dataset.name == "YelpReviewFull":
+        num_classes=5
     elif args.dataset.name in ["CIFAR100"]:
         num_classes=100
     elif args.dataset.name in ["TinyImageNet"]:

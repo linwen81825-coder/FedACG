@@ -1,0 +1,17 @@
+name: "TextSwitchTransformer"
+pretrained: False
+l2_norm: False
+vocab_size: 16000
+max_length: 128  # includes the model's learned CLS token
+pad_token_id: 0
+embed_dim: 256
+depth: 4
+num_heads: 8
+num_experts: 4
+top_k: 2
+expert_hidden_dim: 512
+moe_output_scale: 1.0
+expert_classifier: True
+expert_attention_output: False
+dropout: 0.0
+attn_dropout: 0.0
