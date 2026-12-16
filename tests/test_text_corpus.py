@@ -47,6 +47,38 @@ class TextCorpusTest(unittest.TestCase):
             self.assertEqual(len(vocab), 2)
             self.assertEqual(list(corpus.records(train))[0], ("First, example", 0))
 
+    def test_sst2_glue_tsv_uses_dev_and_ignores_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "SST-2"
+            folder.mkdir()
+            (folder / "train.tsv").write_text(
+                "sentence\tlabel\na good movie\t1\na bad movie\t0\n",
+                encoding="utf-8")
+            (folder / "dev.tsv").write_text(
+                "sentence\tlabel\na great movie\t1\n", encoding="utf-8")
+            (folder / "test.tsv").write_text(
+                "index\tsentence\n0\tunlabelled movie\n", encoding="utf-8")
+            train, evaluation = corpus.locate_corpus(tmp, "SST2")
+            self.assertEqual(evaluation, [folder / "dev.tsv"])
+            self.assertEqual(list(corpus.records(evaluation)), [("a great movie", 1)])
+            vocab, labels, size = corpus.fit_vocabulary(train, 16)
+            self.assertEqual(corpus.infer_label_base(labels, 2), 0)
+            self.assertEqual(size, 2)
+            self.assertNotIn("great", vocab)
+
+    def test_sst2_hf_shards_and_no_hidden_test_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "sst2" / "data"
+            folder.mkdir(parents=True)
+            (folder / "train-00000-of-00001.parquet").touch()
+            (folder / "test-00000-of-00001.parquet").touch()
+            with self.assertRaises(FileNotFoundError):
+                corpus.locate_corpus(tmp, "SST2")
+            valid = folder / "validation-00000-of-00001.parquet"
+            valid.touch()
+            _, evaluation = corpus.locate_corpus(tmp, "SST2")
+            self.assertEqual(evaluation, [valid])
+
     def test_label_validation_and_missing_path(self):
         with self.assertRaises(ValueError):
             corpus.infer_label_base({1, 2}, 4)

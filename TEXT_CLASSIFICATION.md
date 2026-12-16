@@ -15,6 +15,7 @@ The text loader uses local files (no automatic network download). It supports:
 | `ag_news` | 4 | `ag_news/` |
 | `dbpedia_14` | 14 | `dbpedia_14/` |
 | `yelp_review_full` | 5 | `yelp_review_full/` |
+| `sst2` | 2 | `sst2/` or `SST-2/` |
 
 Place the official `train.csv` and `test.csv` in that folder. The usual
 headerless CSV format is class number followed by text fields (e.g. title and
@@ -24,6 +25,17 @@ is also supported. Alternatively provide local `train-*.parquet` and
 Parquet uses the optional `pyarrow` dependency. Set `DATA_PATH` to either the
 parent folder or the specific dataset folder. Existing aliases such as
 `dbpedia_csv` are accepted.
+
+**SST-2 is a special case.** Use the GLUE SST-2 corpus with `train.tsv`
+and `dev.tsv` in `DATA_PATH/SST-2/`, or the local Hugging Face
+[stanfordnlp/sst2](https://huggingface.co/datasets/stanfordnlp/sst2) format
+with `train-*.parquet` and `validation-*.parquet` in `DATA_PATH/sst2/`
+(or its `data/` directory). Headered `train.csv` and `validation.csv`
+are also understood. The labels are negative=0 and positive=1. The official
+test labels are hidden, so evaluation uses the labelled validation/development
+split only (the existing evaluator internally calls it "test"). The loader
+will not fall back to the unlabelled official test split. Prepare the local
+files before running, as with the other datasets.
 
 The loader infers 0-based or 1-based labels from the training split and applies
 that offset to both splits. Override `dataset.label_base=0` or `1` only if
@@ -57,7 +69,7 @@ bash scripts/run_text_classification.sh fedavg dbpedia_14 1
 bash scripts/run_text_classification.sh equal dbpedia_14 2
 ```
 
-Substitute `ag_news` or `yelp_review_full` for the dataset. The default
+Substitute `ag_news`, `yelp_review_full` or `sst2` for the dataset. The default
 configuration matches the original reference: 100 clients, 5% participation,
 Dirichlet 0.1 balanced, 1000 rounds, five local epochs, batch 50, SGD LR 0.01,
 LR decay 0.995, auxiliary 0.01, seed 0; model 4 layers, 4 experts/layer,

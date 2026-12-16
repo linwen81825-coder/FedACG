@@ -1,0 +1,6 @@
+name: "SST2"
+path: "./data"
+client_path: "./client_data"
+num_instances: 0
+download: False
+label_base: 0

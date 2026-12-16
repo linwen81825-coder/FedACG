@@ -55,6 +55,7 @@ def build_text_datasets(args, splits=("train", "test")):
     print("Text dataset {} | train={} | classes={} | vocab={}/{} | max_length={} | label_base={}"
           .format(name, train_count, num_classes, len(vocab) + 2,
                   args.model.vocab_size, length, label_base))
+    print("Evaluation split: {}".format("validation/dev (not hidden test)" if name == "SST2" else "test"))
     datasets = {}
     if "train" in splits:
         datasets["train"] = TextClassificationDataset(train_paths, vocab, num_classes,

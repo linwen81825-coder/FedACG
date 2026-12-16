@@ -40,6 +40,8 @@ def get_numclasses(args,trainset = None):
         num_classes=4
     elif args.dataset.name == "DBpedia14":
         num_classes=14
+    elif args.dataset.name == "SST2":
+        num_classes=2
     elif args.dataset.name == "YelpReviewFull":
         num_classes=5
     elif args.dataset.name in ["CIFAR100"]:

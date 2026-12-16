@@ -1,4 +1,4 @@
-"""Local CSV / Parquet text corpora, with a deterministic train-only vocabulary.
+"""Local CSV / TSV / Parquet text corpora, with a deterministic train-only vocabulary.
 
 No pretrained model, Hugging Face datasets import, or network download is needed.
 Pure corpus reading/tokenization functions; no PyTorch dependency.
@@ -12,6 +12,7 @@ TEXT_DATASETS = {
     "AGNews": (4, ("ag_news", "ag_news_csv", "agnews", "AGNews")),
     "DBpedia14": (14, ("dbpedia_14", "dbpedia_csv", "dbpedia", "DBpedia14")),
     "YelpReviewFull": (5, ("yelp_review_full", "yelp_review_full_csv", "YelpReviewFull")),
+    "SST2": (2, ("sst2", "SST-2", "sst-2", "SST2", "glue/sst2", "stanfordnlp/sst2")),
 }
 PAD_ID = 0
 UNK_ID = 1
@@ -26,9 +27,10 @@ def tokenize(text):
 
 def _split_files(directory, split):
     for folder in (directory, directory / "data"):
-        path = folder / (split + ".csv")
-        if path.is_file():
-            return [path]
+        for suffix in (".csv", ".tsv"):
+            path = folder / (split + suffix)
+            if path.is_file():
+                return [path]
         parquet = sorted(folder.glob(split + "-*.parquet"))
         if not parquet:
             single = folder / (split + ".parquet")
@@ -43,21 +45,28 @@ def _split_files(directory, split):
 def locate_corpus(root, name):
     root = Path(root).expanduser()
     _, aliases = TEXT_DATASETS[name]
+    # GLUE SST-2's official test labels are hidden (-1). Never use that
+    # split for accuracy; dev.tsv or the labelled validation split is required.
+    evaluation_splits = ("validation", "dev") if name == "SST2" else ("test",)
     for directory in [root / alias for alias in aliases] + [root]:
-        train, test = _split_files(directory, "train"), _split_files(directory, "test")
-        if train and test:
-            return train, test
+        train = _split_files(directory, "train")
+        if not train:
+            continue
+        for split in evaluation_splits:
+            evaluation = _split_files(directory, split)
+            if evaluation:
+                return train, evaluation
     raise FileNotFoundError(
-        "No train/test CSV or Parquet pair for {} under {}. "
+        "No train/{} CSV, TSV or Parquet pair for {} under {}. "
         "See TEXT_CLASSIFICATION.md for the required directory layout."
-        .format(name, root))
+        .format("|".join(evaluation_splits), name, root))
 
 
 def _csv_records(path):
     # Official AG News, DBpedia and Yelp CSV: label first, then text columns.
     # Also accept headered exports with a named label and text column(s).
     with path.open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.reader(f)
+        reader = csv.reader(f, delimiter="\t" if path.suffix == ".tsv" else ",")
         first = next(reader, None)
         if first is None:
             raise ValueError("Empty CSV: {}".format(path))
@@ -103,7 +112,7 @@ def _parquet_records(path):
 
 def records(paths):
     for path in paths:
-        if path.suffix == ".csv":
+        if path.suffix in (".csv", ".tsv"):
             yield from _csv_records(path)
         else:
             yield from _parquet_records(path)

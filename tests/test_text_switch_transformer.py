@@ -15,7 +15,7 @@ from models.expert_parameters import switch_expert_parameter_groups
 from models.switch_transformer import SwitchTransformer, TopKMoE
 from models.text_switch_transformer import TextSwitchTransformer
 from servers.base import ServerM
-from utils import get_dataset, DatasetSplitSubset
+from utils import get_dataset, DatasetSplitSubset, get_numclasses
 
 
 class TextSwitchTest(unittest.TestCase):
@@ -142,6 +142,31 @@ class TextSwitchTest(unittest.TestCase):
             ids, labels = next(iter(torch.utils.data.DataLoader(local, batch_size=4)))
             self.assertEqual(ids.shape, (4, 11))
             self.assertEqual(self.model()(ids)["logit"].shape, (4, 4))
+
+    def test_sst2_dataset_uses_labelled_dev_split_and_two_class_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "SST-2"
+            folder.mkdir()
+            (folder / "train.tsv").write_text(
+                "sentence\tlabel\na good film\t1\na bad film\t0\n", encoding="utf-8")
+            (folder / "dev.tsv").write_text(
+                "sentence\tlabel\nan excellent film\t1\n", encoding="utf-8")
+            (folder / "test.tsv").write_text(
+                "index\tsentence\n0\tunlabelled\n", encoding="utf-8")
+            args = OmegaConf.create(dict(
+                dataset=dict(name="SST2", path=tmp, download=False, label_base=0),
+                model=dict(name="TextSwitchTransformer", vocab_size=32,
+                           max_length=12, pad_token_id=0)))
+            data = build_text_datasets(args)
+            self.assertEqual(get_numclasses(args), 2)
+            self.assertEqual(len(data["train"]), 2)
+            self.assertEqual(len(data["test"]), 1)
+            self.assertEqual(data["test"][0][1], 1)
+            ids, labels = next(iter(torch.utils.data.DataLoader(data["test"], batch_size=1)))
+            model = TextSwitchTransformer(None, num_classes=get_numclasses(args),
+                    vocab_size=32, max_length=12, embed_dim=8, depth=2,
+                    num_heads=2, expert_hidden_dim=16, expert_classifier=True)
+            self.assertEqual(model(ids)["logit"].shape, (1, 2))
 
     def test_vision_model_still_accepts_images_and_keeps_expert_groups(self):
         model = SwitchTransformer(None, num_classes=10, embed_dim=8, depth=2,
