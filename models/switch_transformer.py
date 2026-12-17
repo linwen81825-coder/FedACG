@@ -108,6 +108,9 @@ class TopKMoE(nn.Module):
                     for ffn in self.experts
                 ])
 
+    def _has_expert_forward_hooks(self):
+        return any(getattr(expert, "_forward_hooks", None) for expert in self.experts)
+
     def forward(self, tokens, logit_detach=False, l2_norm=False, token_mask=None):
         batch_size, num_tokens, embed_dim = tokens.shape
         if token_mask is not None:
@@ -116,21 +119,25 @@ class TopKMoE(nn.Module):
 
         router_logits = self.router(tokens)
         router_probs = F.softmax(router_logits, dim=-1)
-
-        # Select two experts per token. Softmax over the selected logits
-        # renormalizes the two routing weights so they sum to one.
         topk_logits, topk_indices = torch.topk(
             router_logits, k=self.top_k, dim=-1
         )
         topk_gates = F.softmax(topk_logits, dim=-1)
         observer = getattr(self, "semantic_route_observer", None)
         if self.training and observer is not None:
-            # Keep the existing observer signature. Padded routes carry
-            # exactly zero semantic mass and cannot affect the histogram.
-            observed_gates = (topk_gates if token_mask is None else
-                              topk_gates.masked_fill(~token_mask.unsqueeze(-1), 0))
-            observer(topk_indices.detach(), observed_gates.detach())
+            # Raw gates plus the mask let the observer skip needless masking.
+            observer(topk_indices.detach(), topk_gates.detach(), token_mask)
+        if self._has_expert_forward_hooks():
+            # External expert hooks (e.g. ExpertActivity) require the sparse
+            # path so only experts that actually receive tokens are called.
+            return self._forward_sparse(router_probs, topk_indices, topk_gates,
+                                        tokens, logit_detach, l2_norm, token_mask)
+        return self._forward_dense(router_probs, topk_indices, topk_gates,
+                                   tokens, logit_detach, l2_norm, token_mask)
 
+    def _forward_sparse(self, router_probs, topk_indices, topk_gates,
+                        tokens, logit_detach, l2_norm, token_mask):
+        batch_size, num_tokens, embed_dim = tokens.shape
         flat_tokens = tokens.reshape(-1, embed_dim)
         flat_indices = topk_indices.reshape(-1, self.top_k)
         flat_gates = topk_gates.reshape(-1, self.top_k)
@@ -141,27 +148,20 @@ class TopKMoE(nn.Module):
         combined = torch.zeros_like(
             flat_tokens, dtype=torch.promote_types(flat_tokens.dtype, flat_gates.dtype)
         )
-        # Only the final FFN MoE has classifiers. Predict from selected CLS
-        # expert outputs before the residual can bypass the classification path.
         logits = (tokens.new_zeros((batch_size, self.num_classes))
                   if self.num_classes is not None else None)
 
-        # Dispatch each token to each of its selected experts and combine
-        # the two expert outputs using the normalized routing weights.
         for expert_id, expert in enumerate(self.experts):
             selected = flat_indices == expert_id
             if flat_valid is not None:
                 selected = selected & flat_valid
             token_indices, gate_slots = torch.where(selected)
-
             if token_indices.numel() == 0:
                 continue
-
             expert_inputs = flat_tokens.index_select(0, token_indices)
             expert_outputs = expert(expert_inputs)
             expert_gates = flat_gates[token_indices, gate_slots].unsqueeze(-1)
             weighted_outputs = expert_outputs * expert_gates
-
             combined = combined.index_add(
                 0, token_indices, weighted_outputs.to(combined.dtype)
             )
@@ -178,39 +178,72 @@ class TopKMoE(nn.Module):
                     logits = logits.index_add(
                         0, cls_ids, (scores * cls_gates).to(logits.dtype)
                     )
-
-        combined = combined.reshape(
-            batch_size, num_tokens, embed_dim
-        )
-
-        # Top-K load balancing: normalize the selected-expert counts by K,
-        # so the per-expert load fractions sum to one.
-        selected_mask = F.one_hot(
-            topk_indices, num_classes=self.num_experts
-        ).to(dtype=router_probs.dtype)
-
-        if token_mask is None:
-            # Preserve the original image path exactly.
-            expert_load = (
-                selected_mask.sum(dim=2) / float(self.top_k)
-            ).mean(dim=(0, 1))
-            router_importance = router_probs.mean(dim=(0, 1))
-        else:
-            # Normalize only over actual dispatched tokens (including CLS).
-            valid = token_mask.unsqueeze(-1).to(router_probs.dtype)
-            count = token_mask.sum().clamp_min(1).to(router_probs.dtype)
-            expert_load = ((selected_mask.sum(dim=2) / float(self.top_k)) *
-                           valid).sum(dim=(0, 1)) / count
-            router_importance = (router_probs * valid).sum(dim=(0, 1)) / count
-
-        aux_loss = self.num_experts * torch.sum(
-            expert_load * router_importance
-        )
-
+        combined = combined.reshape(batch_size, num_tokens, embed_dim)
+        aux_loss = self._aux_loss(router_probs, topk_indices, token_mask)
         if logits is not None:
             return combined, aux_loss, logits
         return combined, aux_loss
 
+    def _aux_loss(self, router_probs, topk_indices, token_mask):
+        # Top-K load balancing: normalize the selected-expert counts by K,
+        # so the per-expert load fractions sum to one.
+        if token_mask is None:
+            rows = topk_indices.reshape(-1)
+            counts = torch.bincount(rows, minlength=self.num_experts).to(router_probs.dtype)
+            expert_load = (counts / float(self.top_k) /
+                           float(router_probs.size(0) * router_probs.size(1)))
+            router_importance = router_probs.mean(dim=(0, 1))
+        else:
+            valid = token_mask.unsqueeze(-1).to(router_probs.dtype)
+            count = token_mask.sum().clamp_min(1).to(router_probs.dtype)
+            selected = token_mask.unsqueeze(-1).expand_as(topk_indices).reshape(-1).to(router_probs.dtype)
+            counts = torch.bincount(topk_indices.reshape(-1), weights=selected,
+                                    minlength=self.num_experts).to(router_probs.dtype)
+            expert_load = counts / float(self.top_k) / count
+            router_importance = (router_probs * valid).sum(dim=(0, 1)) / count
+        return self.num_experts * torch.sum(expert_load * router_importance)
+
+    def _forward_dense(self, router_probs, topk_indices, topk_gates,
+                       tokens, logit_detach, l2_norm, token_mask):
+        batch_size, num_tokens, embed_dim = tokens.shape
+        flat_tokens = tokens.reshape(-1, embed_dim)
+        flat_indices = topk_indices.reshape(-1, self.top_k)
+        flat_gates = topk_gates.reshape(-1, self.top_k)
+        flat_valid = token_mask.reshape(-1) if token_mask is not None else None
+
+        combined = torch.zeros_like(
+            flat_tokens, dtype=torch.promote_types(flat_tokens.dtype, flat_gates.dtype)
+        )
+        logits = (tokens.new_zeros((batch_size, self.num_classes))
+                  if self.num_classes is not None else None)
+        cls_rows = None
+        cls_indices = None
+        cls_gates = None
+        if logits is not None and batch_size > 0:
+            cls_rows = torch.arange(batch_size, device=tokens.device) * num_tokens
+            cls_indices = flat_indices.index_select(0, cls_rows)
+            cls_gates = flat_gates.index_select(0, cls_rows)
+
+        for expert_id, expert in enumerate(self.experts):
+            slot_weights = flat_gates * (flat_indices == expert_id)
+            weights = slot_weights.sum(dim=1)
+            if flat_valid is not None:
+                weights = weights.masked_fill(~flat_valid, 0)
+            expert_outputs = expert(flat_tokens)
+            combined = combined + (expert_outputs * weights.unsqueeze(-1)).to(combined.dtype)
+            if logits is not None and batch_size > 0:
+                cls_gate = (cls_gates * (cls_indices == expert_id)).sum(dim=1).unsqueeze(-1)
+                cls_features = expert_outputs.index_select(0, cls_rows)
+                if logit_detach:
+                    cls_features = cls_features.detach()
+                    cls_gate = cls_gate.detach()
+                scores = expert.classify(cls_features, l2_norm)
+                logits = logits + (scores * cls_gate).to(logits.dtype)
+        combined = combined.reshape(batch_size, num_tokens, embed_dim)
+        aux_loss = self._aux_loss(router_probs, topk_indices, token_mask)
+        if logits is not None:
+            return combined, aux_loss, logits
+        return combined, aux_loss
 
 class ExpertOutputAttention(nn.Module):
     """Shared Q/K/V and attention, with a sparse expert output projection."""

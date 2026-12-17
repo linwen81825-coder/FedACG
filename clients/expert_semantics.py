@@ -25,15 +25,22 @@ class ExpertSemantics:
 
     def _observer(self, name, num_experts, cls_only):
         @torch.no_grad()
-        def record(indices, gates):
+        def record(indices, gates, token_mask=None):
             if self.labels is None:
                 return
             if cls_only:
+                # Only the CLS position (always valid) contributes.
                 indices, gates = indices[:, :1], gates[:, :1]
+                if token_mask is not None:
+                    gates = gates.masked_fill(~token_mask[:, :1].unsqueeze(-1), 0)
+            elif token_mask is not None:
+                gates = gates.masked_fill(~token_mask.unsqueeze(-1), 0)
             labels = self.labels[:, None, None].expand_as(indices)
             bins = (indices * self.num_classes + labels).reshape(-1)
-            mass = torch.bincount(bins, weights=gates.detach().float().reshape(-1),
-                                  minlength=num_experts * self.num_classes)
+            weights = gates.reshape(-1)
+            if weights.dtype != torch.float32:
+                weights = weights.float()
+            mass = torch.bincount(bins, weights=weights, minlength=num_experts * self.num_classes)
             self.batch[name] = mass.reshape(num_experts, self.num_classes)
         return record
 

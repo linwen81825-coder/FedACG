@@ -46,6 +46,8 @@ class Client():
         self.global_model =  copy.deepcopy(model)
         for par in self.global_model.parameters():
             par.requires_grad = False
+        self._prox_params = None
+        self._prox_reference = None
 
         self.criterion = nn.CrossEntropyLoss()
         if self.args.client.get('LC'):
@@ -152,12 +154,35 @@ class Client():
             weights['Dyn'] = self.args.client.Dyn.weight
         return weights
 
+    def _prepare_prox_loss(self):
+        """Cache the proximal reference and parameters once per local round."""
+        if not self.args.client.get('prox_loss'):
+            self._prox_params = None
+            self._prox_reference = None
+            return
+        global_params = dict(self.global_model.named_parameters())
+        prox_params = []
+        prox_refs = []
+        for name, param in self.model.named_parameters():
+            if name in self.expert_fedavg_keys:
+                # In the hybrid mode, only shared parameters use FedACG prox.
+                continue
+            prox_params.append(param)
+            prox_refs.append(global_params[name].detach())
+        self._prox_params = prox_params
+        self._prox_reference = torch.cat([ref.reshape(-1) for ref in prox_refs])
+
+    def _prox_loss(self):
+        flat_params = torch.cat([param.reshape(-1) for param in self._prox_params])
+        return (flat_params - self._prox_reference).pow(2).sum()
+
     def local_train(self, global_epoch, **kwargs):
         self.global_epoch = global_epoch
 
         self.model.to(self.device)
         self.global_model.to(self.device)
-        scaler = GradScaler()
+        self._prepare_prox_loss()
+        scaler = GradScaler(enabled=bool(self.args.use_amp) and self.device.type == 'cuda')
         start = time.time()
         loss_meter = AverageMeter('Loss', ':.2f')
         time_meter = AverageMeter('BatchTime', ':3.1f')
@@ -262,14 +287,7 @@ class Client():
             losses['switch_aux'] = results['aux_loss']
         ## Weight L2 loss
         if self.args.client.get('prox_loss'):
-            prox_loss = 0
-            fixed_params = {n:p for n,p in self.global_model.named_parameters()}
-            for n, p in self.model.named_parameters():
-                if n in self.expert_fedavg_keys:
-                    # In the hybrid mode, only shared parameters use FedACG prox.
-                    continue
-                prox_loss += ((p-fixed_params[n].detach())**2).sum()  
-            losses["prox"] = prox_loss
+            losses["prox"] = self._prox_loss()
 
         #FedLC
         if self.args.client.get('LC'):
