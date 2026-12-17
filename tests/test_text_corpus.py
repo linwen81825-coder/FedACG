@@ -66,6 +66,17 @@ class TextCorpusTest(unittest.TestCase):
             self.assertEqual(size, 2)
             self.assertNotIn("great", vocab)
 
+    def test_emotion_official_split(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "emotion"
+            folder.mkdir()
+            for split in ("train", "validation", "test"):
+                (folder / (split + "-00000-of-00001.parquet")).touch()
+            train, evaluation = corpus.locate_corpus(tmp, "Emotion")
+            self.assertEqual(train, [folder / "train-00000-of-00001.parquet"])
+            self.assertEqual(evaluation, [folder / "test-00000-of-00001.parquet"])
+            self.assertEqual(corpus.TEXT_DATASETS["Emotion"][0], 6)
+
     def test_sst2_hf_shards_and_no_hidden_test_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "sst2" / "data"

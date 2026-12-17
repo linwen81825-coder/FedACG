@@ -16,6 +16,7 @@ The text loader uses local files (no automatic network download). It supports:
 | `dbpedia_14` | 14 | `dbpedia_14/` |
 | `yelp_review_full` | 5 | `yelp_review_full/` |
 | `sst2` | 2 | `sst2/` or `SST-2/` |
+| `emotion` | 6 | `emotion/` |
 
 Place the official `train.csv` and `test.csv` in that folder. The usual
 headerless CSV format is class number followed by text fields (e.g. title and
@@ -25,6 +26,12 @@ is also supported. Alternatively provide local `train-*.parquet` and
 Parquet uses the optional `pyarrow` dependency. Set `DATA_PATH` to either the
 parent folder or the specific dataset folder. Existing aliases such as
 `dbpedia_csv` are accepted.
+
+**Emotion** uses the official split of Hugging Face `dair-ai/emotion`
+(`split/` configuration): labelled `train-*.parquet` (16,000 rows),
+`validation-*.parquet` (2,000) and `test-*.parquet` (2,000) with 0-based labels
+0-5. The trainer uses the official train split for client partitioning and the
+official test split for evaluation.
 
 **SST-2 is a special case.** Use the GLUE SST-2 corpus with `train.tsv`
 and `dev.tsv` in `DATA_PATH/SST-2/`, or the local Hugging Face

@@ -44,6 +44,8 @@ def get_numclasses(args,trainset = None):
         num_classes=2
     elif args.dataset.name == "YelpReviewFull":
         num_classes=5
+    elif args.dataset.name == "Emotion":
+        num_classes=6
     elif args.dataset.name in ["CIFAR100"]:
         num_classes=100
     elif args.dataset.name in ["TinyImageNet"]:

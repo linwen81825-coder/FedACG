@@ -7,7 +7,7 @@ set -euo pipefail
 method="${1:-proposed}"
 dataset="${2:-dbpedia_14}"
 gpu="${3:-0}"
-case "$dataset" in ag_news|dbpedia_14|yelp_review_full|sst2) ;; *) echo "Expected dataset ag_news|dbpedia_14|yelp_review_full|sst2" >&2; exit 2;; esac
+case "$dataset" in ag_news|dbpedia_14|yelp_review_full|sst2|emotion) ;; *) echo "Expected dataset ag_news|dbpedia_14|yelp_review_full|sst2|emotion" >&2; exit 2;; esac
 case "$method" in proposed|equal|fedavg) ;; *) echo "Expected method proposed|equal|fedavg" >&2; exit 2;; esac
 cd "$(dirname "$0")/.."
 export CUDA_VISIBLE_DEVICES="$gpu"

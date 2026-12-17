@@ -13,6 +13,7 @@ TEXT_DATASETS = {
     "DBpedia14": (14, ("dbpedia_14", "dbpedia_csv", "dbpedia", "DBpedia14")),
     "YelpReviewFull": (5, ("yelp_review_full", "yelp_review_full_csv", "YelpReviewFull")),
     "SST2": (2, ("sst2", "SST-2", "sst-2", "SST2", "glue/sst2", "stanfordnlp/sst2")),
+    "Emotion": (6, ("emotion", "Emotion", "dair-ai/emotion")),
 }
 PAD_ID = 0
 UNK_ID = 1
