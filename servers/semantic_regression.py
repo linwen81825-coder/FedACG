@@ -9,7 +9,7 @@ import numpy as np
 class SemanticRegression:
     def __init__(self, decay=.95, ridge=.001, warmup=10, strength=1., max_ratio=.5):
         if not (0 < decay <= 1 and ridge > 0 and warmup >= 1 and
-                0 <= strength <= 1 and max_ratio >= 0):
+                strength >= 0 and max_ratio >= 0):
             raise ValueError('Invalid expert semantic regression options')
         self.decay, self.ridge, self.warmup = decay, ridge, warmup
         self.strength, self.max_ratio = strength, max_ratio
