@@ -12,6 +12,19 @@ from clients.expert_semantics import ExpertSemantics
 
 
 class SwitchVisionTest(unittest.TestCase):
+    def test_scratch(self):
+        # A meta-device construction checks the full architecture without allocating 1 GB.
+        from unittest.mock import patch
+        with torch.device("meta"), patch(
+            "transformers.SwitchTransformersEncoderModel.from_pretrained",
+            side_effect=AssertionError("unexpected checkpoint load"),
+        ):
+            model = SwitchBase8Vision(None, 10)
+        self.assertEqual(model.depth, 12)
+        self.assertEqual(len(switch_expert_parameter_groups(model)), 48)
+        self.assertEqual(sum(p.numel() for p in model.parameters()), 283266442)
+        self.assertTrue(all(p.requires_grad for p in model.parameters()))
+
     def test_top2(self):
         torch.manual_seed(7)
         cfg = SwitchTransformersConfig(
@@ -22,7 +35,7 @@ class SwitchVisionTest(unittest.TestCase):
         source = SwitchTransformersForConditionalGeneration(cfg)
         with tempfile.TemporaryDirectory() as folder:
             source.save_pretrained(folder)
-            model = SwitchBase8Vision(None, 10, checkpoint=folder)
+            model = SwitchBase8Vision(None, 10, checkpoint=folder, pretrained=True)
         groups = switch_expert_parameter_groups(model)
         self.assertEqual(len(groups), 16)
         self.assertTrue(all(k in model.state_dict() for keys in groups.values() for k in keys))

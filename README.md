@@ -195,18 +195,19 @@ bash scripts/run_switch_base8_vision.sh equal 0
 bash scripts/run_switch_base8_vision.sh active 0
 ```
 
-Set DATA_ROOT to the CIFAR directory (default ./data) and optionally
-SWITCH_CHECKPOINT to a local Hugging Face google/switch-base-8 directory.
+The default is training from scratch (model.pretrained=False, load_model_path=False).
+No Hugging Face download is needed. Set DATA_ROOT to the CIFAR directory
+(default ./data). For optional transfer learning append model.pretrained=True
+and optionally set SWITCH_CHECKPOINT to a local google/switch-base-8 directory.
 Extra Hydra overrides follow the GPU ID. Use a distinct exp_name for saved runs.
 The example keeps 100 clients, 5% participation and alpha=0.1, with train/eval
 batches of 8/16. These are starting settings, not tuned hyperparameters.
-Full fine-tuning is memory intensive. Clients are instantiated on demand,
+Full training is memory intensive. Clients are instantiated on demand,
 but each participant still adds a model and a delta to server RAM.
 
-Only the text-pretrained encoder is transferred. A new 4x4 RGB patch projection,
+In transfer mode only the text-pretrained encoder is transferred. A new 4x4 RGB patch projection,
 learned 2D position grid and linear head are trained with the backbone.
-All patches are mean-pooled. Each sparse layer reuses the pretrained router and
-eight FFNs, dispatches each patch to two experts without capacity dropping,
+All patches are mean-pooled. Each sparse layer has a router and eight FFNs, dispatches each patch to two experts without capacity dropping,
 and normalizes the selected logits with softmax. The original vision model
 remains available as model=switch_transformer. No text tokenizer is required.
 

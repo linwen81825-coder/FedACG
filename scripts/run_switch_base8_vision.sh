@@ -8,7 +8,14 @@ esac
 cd "$(dirname "$0")/.."
 export CUDA_VISIBLE_DEVICES="${2:-0}"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-name="FedACG_SwitchBase8Vision_top2_${aggregation}"
+init=scratch
+for option in "${@:3}"; do
+  case "${option,,}" in
+    model.pretrained=true) init=pretrained ;;
+    model.pretrained=false) init=scratch ;;
+  esac
+done
+name="FedACG_SwitchBase8Vision_top2_${init}_${aggregation}"
 mkdir -p logs
 echo "GPU $CUDA_VISIBLE_DEVICES | $name | logs/$name.log"
 python -u federated_train.py \
@@ -16,7 +23,7 @@ python -u federated_train.py \
   server.expert_aggregation="$aggregation" server.expert_momentum_mode=fixed \
   server.expert_fixed_momentum=null \
   dataset=cifar10 dataset.path="${DATA_ROOT:-./data}" dataset.download=True \
-  model=switch_base8 model.checkpoint="${SWITCH_CHECKPOINT:-google/switch-base-8}" \
+  model=switch_base8 load_model_path=False model.checkpoint="${SWITCH_CHECKPOINT:-google/switch-base-8}" \
   output_model_path=switch_base8_vision.pt ablation.train=all exp_name="$name" \
   trainer.num_clients=100 trainer.participation_rate=0.05 \
   split.mode=dirichlet split.alpha=0.1 split.unbalanced=False \

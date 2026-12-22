@@ -1,5 +1,5 @@
 name: SwitchBase8Vision
-pretrained: true
+pretrained: false
 checkpoint: google/switch-base-8
 patch_size: 4
 base_grid_size: 8
