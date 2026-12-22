@@ -127,7 +127,7 @@ class TopKMoE(nn.Module):
         if self.training and observer is not None:
             # Raw gates plus the mask let the observer skip needless masking.
             observer(topk_indices.detach(), topk_gates.detach(), token_mask)
-        if self._has_expert_forward_hooks():
+        if getattr(self, "sparse_only", False) or self._has_expert_forward_hooks():
             # External expert hooks (e.g. ExpertActivity) require the sparse
             # path so only experts that actually receive tokens are called.
             return self._forward_sparse(router_probs, topk_indices, topk_gates,

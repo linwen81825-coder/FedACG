@@ -40,8 +40,8 @@ class TextClassificationDataset(Dataset):
 
 
 def build_text_datasets(args, splits=("train", "test")):
-    if args.model.name != "TextSwitchTransformer":
-        raise ValueError("Text datasets require model=text_switch_transformer")
+    if args.model.name not in ("TextSwitchTransformer", "SwitchBase8Text"):
+        raise ValueError("Text datasets require model=switch_base8_text or model=text_switch_transformer")
     if args.dataset.get("download", False):
         raise ValueError("Text corpora must be prepared locally; see TEXT_CLASSIFICATION.md")
     if int(args.model.pad_token_id) != PAD_ID:

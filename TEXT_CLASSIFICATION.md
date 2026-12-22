@@ -1,10 +1,12 @@
-# Text classification with the existing FedACG Switch Transformer
+# Switch-Base-8 Top-2 text classification
 
-This branch extends the vision model in place with a separate text input embedding.
-The original vision configuration, Top-2 expert modules, expert classification
-heads, expert parameter grouping, FedAvg, FedACG, and semantic regression all
-remain shared. Text examples provide a padded integer token tensor and a class
-label through the original training/evaluation interface.
+Install `pip install transformers==4.48.3` in the FedACG environment.
+The launcher defaults to `model=switch_base8_text`. All encoder, embedding,
+router and classification weights start from scratch. No Hub access is needed.
+The classifier uses the encoder only, the local training vocabulary, learned CLS
+and relative attention bias. Each valid token is dispatched to two of eight
+experts per sparse layer with normalized gates and no capacity dropping.
+The original small model is available with `MODEL=text_switch_transformer`.
 
 ## Local datasets
 
@@ -62,7 +64,7 @@ The last 127 input positions include real tokens and right-padding as needed.
 Padding keys are masked in attention, padding is excluded from expert dispatch
 and load balancing, and its routing mass is zero for semantic statistics.
 The final MoE still uses the same CLS-only semantic statistics and
-gate-weighted independent expert classifiers as the vision model.
+gate-weighted independent expert classifiers as the original text model.
 
 ## Runs
 
@@ -76,18 +78,18 @@ bash scripts/run_text_classification.sh fedavg dbpedia_14 1
 bash scripts/run_text_classification.sh equal dbpedia_14 2
 ```
 
-Substitute `ag_news`, `yelp_review_full` or `sst2` for the dataset. The default
+Substitute `ag_news`, `yelp_review_full` `emotion` or `sst2` for the dataset. The default
 configuration matches the original reference: 100 clients, 5% participation,
-Dirichlet 0.1 balanced, 1000 rounds, five local epochs, batch 50, SGD LR 0.01,
-LR decay 0.995, auxiliary 0.01, seed 0; model 4 layers, 4 experts/layer,
-Top-2, hidden 256, eight heads, expert hidden 512, scratch. Proposed uses
+Dirichlet 0.1 balanced, 1000 rounds, five local epochs, batch 8 (eval 16), SGD LR 0.01,
+LR decay 0.995, auxiliary 0.01, seed 0; 12 layers with MoE in layers 2/4/6/8/10/12,
+Top-2, hidden 768, 12 heads, expert hidden 3072, dropout 0.1. Proposed uses
 FedACG momentum 0.85, semantic strength 1.0, cap 0.5, decay 0.95,
 ridge 0.001, warmup 10 and scope all. FedAvg uses no server momentum or
 proximal loss, but the same model and auxiliary loss. Equal uses standard
 FedACG with semantic correction disabled and is the direct ablation of
 Proposed.
 
-Logs are stored under `logs/TextSwitch_*.log`. Checkpoints use the existing
+Logs are stored under `logs/SwitchBase8Text_Scratch_Top2_*.log`. Checkpoints use the existing
 FedACG path convention. Run the two methods for the same dataset only after
 the first has produced its client split; the original split writer is not
 concurrency-safe. Re-create partitions if the underlying record order changes.
@@ -101,8 +103,9 @@ ROUNDS=2 EPOCHS=1 BATCH=16 MAX_LENGTH=32 VOCAB_SIZE=1000 \
 ```
 
 The smoke settings are only for validation, not a comparable formal run.
-The original Trainer creates two model copies per client; check CPU memory
-for 100 clients, especially with larger vocabularies or longer corpora.
+Switch-Base-8 clients are created on demand. Server RAM still scales with the
+number of participants and, for Proposed, the semantic regression history.
+Adjust BATCH and EVAL_BATCH for GPU memory.
 Use identical data/architecture/batch settings for all compared methods.
 Text and image models are separate initializations; do not load image checkpoints
 into the text model.
@@ -110,6 +113,7 @@ into the text model.
 ## Tests
 
 ```bash
+PYTHONPATH=. python tests/test_switch_base8_text.py
 python tests/test_text_corpus.py
 PYTHONPATH=. python -m unittest discover -s tests -p 'test_text_switch_transformer.py'
 PYTHONPATH=. python -m unittest discover -s tests -p 'test_semantic_integration.py'

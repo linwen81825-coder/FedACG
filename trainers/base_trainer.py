@@ -3,6 +3,8 @@ from typing import Callable, Dict, Tuple, Union, List, Type, Any
 from argparse import Namespace
 from collections import defaultdict
 
+from queue import Queue
+
 import torch
 import torch.nn as nn
 import torch.multiprocessing as mp
@@ -78,7 +80,13 @@ class Trainer():
         self.local_lr_decay = trainer_args.local_lr_decay
 
 
-        self.clients: List[Client] = [client_type(self.args, client_index=c, model=copy.deepcopy(self.model)) for c in range(self.args.trainer.num_clients)]
+        # Avoid keeping two large encoder copies per registered client.
+        self.lazy_clients = getattr(model, 'lazy_clients', False)
+        self.client_type = client_type
+        self.clients = None if self.lazy_clients else [
+            client_type(self.args, client_index=c, model=copy.deepcopy(self.model))
+            for c in range(self.num_clients)
+        ]
         self.server = server
         if self.args.server.momentum > 0 or self.args.client.get('Dyn'):
             self.server.set_momentum(self.model)
@@ -120,7 +128,9 @@ class Trainer():
             task = task_queue.get()
             if task is None:
                 break
-            client = self.clients[task['client_idx']]
+            idx = task['client_idx']
+            client = (self.client_type(self.args, client_index=idx, model=copy.deepcopy(self.model))
+                      if self.lazy_clients else self.clients[idx])
 
             local_dataset = DatasetSplitSubset(
                 self.datasets['train'],
@@ -153,7 +163,9 @@ class Trainer():
 
     def train(self) -> Dict:
 
-        result_queue = mp.Manager().Queue()
+        # Keep large tensors out of /dev/shm for serial Switch runs.
+        serial_lazy = self.lazy_clients and not self.args.multiprocessing
+        result_queue = Queue() if serial_lazy else mp.Manager().Queue()
 
         M = max(int(self.participation_rate * self.num_clients), 1)
 
@@ -179,7 +191,7 @@ class Trainer():
             if self.participation_rate < 1.:
                 selected_client_ids = np.random.choice(range(self.num_clients), M, replace=False)
             else:
-                selected_client_ids = range(len(self.clients))
+                selected_client_ids = range(self.num_clients)
             logger.info(f"Global epoch {epoch}, Selected client : {selected_client_ids}")
 
             current_lr = self.lr
@@ -212,7 +224,7 @@ class Trainer():
                 if self.args.multiprocessing:
                     task_queues[i].put(task_queue_input)
                 else:
-                    task_queue = mp.Queue()
+                    task_queue = Queue() if serial_lazy else mp.Queue()
                     task_queue.put(task_queue_input)
                     self.local_update(self.device, task_queue, result_queue)
 
@@ -357,8 +369,3 @@ class Trainer():
         return {
             "acc": acc
         }
-    
-
-
-
-    

@@ -15,8 +15,8 @@ class ExpertSemantics:
             if isinstance(layer, TopKMoE):
                 if getattr(layer, 'semantic_route_observer', None) is not None:
                     raise RuntimeError('Semantic route observer already installed')
-                layer.semantic_route_observer = self._observer(name, layer.num_experts,
-                                                                name.startswith(f'blocks.{model.depth - 1}.'))
+                cls_only = getattr(layer, "cls_only", name.startswith(f'blocks.{model.depth - 1}.'))
+                layer.semantic_route_observer = self._observer(name, layer.num_experts, cls_only)
                 self.layers.append(layer)
 
     def begin_batch(self, labels):

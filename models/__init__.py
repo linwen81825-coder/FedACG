@@ -16,3 +16,4 @@ from models.build import build_encoder
 
 # Text input embedding, sharing the existing TopKMoE and Transformer blocks.
 from models.text_switch_transformer import TextSwitchTransformer
+from models.switch_base8_text import SwitchBase8Text

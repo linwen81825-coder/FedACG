@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bash scripts/run_text_classification.sh proposed dbpedia_14 0
 # Optional environment overrides: DATA_PATH, CLIENT_PATH, ROUNDS, EPOCHS, RATE,
-# CLIENTS, BATCH, ALPHA, SEED, VOCAB_SIZE, MAX_LENGTH, DECAY, RIDGE, WARMUP,
+# CLIENTS, BATCH, EVAL_BATCH, MODEL, ALPHA, SEED, VOCAB_SIZE, MAX_LENGTH, DECAY, RIDGE, WARMUP,
 # STRENGTH, MAX_RATIO, AUX, LR, LR_DECAY. Extra Hydra overrides go after GPU.
 set -euo pipefail
 method="${1:-proposed}"
@@ -16,7 +16,12 @@ rate="${RATE:-0.05}"
 clients="${CLIENTS:-100}"
 rounds="${ROUNDS:-1000}"
 epochs="${EPOCHS:-5}"
-batch="${BATCH:-50}"
+model="${MODEL:-switch_base8_text}"
+case "$model" in
+  switch_base8_text) batch="${BATCH:-8}"; eval_batch="${EVAL_BATCH:-16}"; prefix=SwitchBase8Text_Scratch_Top2 ;;
+  text_switch_transformer) batch="${BATCH:-50}"; eval_batch="${EVAL_BATCH:-128}"; prefix=TextSwitch ;;
+  *) echo "Expected MODEL=switch_base8_text or text_switch_transformer" >&2; exit 2 ;;
+esac
 alpha="${ALPHA:-0.1}"
 seed="${SEED:-0}"
 aux="${AUX:-0.01}"
@@ -29,7 +34,7 @@ lr="${LR:-0.01}"
 lr_decay="${LR_DECAY:-0.995}"
 vocab="${VOCAB_SIZE:-16000}"
 max_length="${MAX_LENGTH:-128}"
-name="TextSwitch_${dataset}_${method}_a${alpha}_n${clients}_rate${rate}_R${rounds}_E${epochs}_B${batch}_V${vocab}_L${max_length}_lr${lr}_ld${lr_decay}_aux${aux}_seed${seed}"
+name="${prefix}_${dataset}_${method}_a${alpha}_n${clients}_rate${rate}_R${rounds}_E${epochs}_B${batch}_V${vocab}_L${max_length}_lr${lr}_ld${lr_decay}_aux${aux}_seed${seed}"
 if [[ "$method" == fedavg ]]; then
   algorithm=(server=base client=base "+client.switch_aux_loss.weight=$aux")
 else
@@ -53,8 +58,8 @@ echo "GPU $CUDA_VISIBLE_DEVICES | $name | logs/$name.log"
 python -u federated_train.py "${algorithm[@]}" \
   "dataset=$dataset" "dataset.path=${DATA_PATH:-./data}" \
   "dataset.client_path=${CLIENT_PATH:-./client_data}" dataset.download=False \
-  model=text_switch_transformer "model.vocab_size=$vocab" "model.max_length=$max_length" \
-  model.expert_classifier=True model.expert_attention_output=False model.moe_output_scale=1.0 \
+  "model=$model" model.pretrained=False load_model_path=False "model.vocab_size=$vocab" "model.max_length=$max_length" \
+  model.expert_classifier=True "evaler.batch_size=$eval_batch" "output_model_path=$prefix.pt" \
   ablation.train=all split.mode=dirichlet "split.alpha=$alpha" split.unbalanced=False \
   "trainer.num_clients=$clients" "trainer.participation_rate=$rate" \
   "trainer.global_rounds=$rounds" "trainer.local_epochs=$epochs" \
