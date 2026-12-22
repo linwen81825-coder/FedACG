@@ -1,0 +1,9 @@
+# Switch aggregation adaptations. Keep the same client=ACG and shared FedACG.
+type: ExpertCompare
+FedACG: true
+momentum: 0.85
+method: equal  # equal, fedmoe_da, fedvla, ddome, fed_moe
+reserve_size: 128
+neighbors: 2
+temperature: 1.0
+mix: 0.5

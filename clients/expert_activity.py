@@ -1,4 +1,6 @@
 """Track training-time expert dispatch, not artificial weight-decay/prox deltas."""
+from collections import Counter
+
 from models.expert_parameters import named_switch_experts
 
 
@@ -10,7 +12,8 @@ class ExpertActivity:
     when training is complete. No additional routing or model forwards.
     """
     def __init__(self, model):
-        self.batch = set()
+        self.batch = Counter()
+        self.counts = Counter()
         self.active = set()
         self.handles = []
         for name, expert in named_switch_experts(model):
@@ -20,7 +23,7 @@ class ExpertActivity:
     def _hook(self, name):
         def record(module, inputs, output):
             if module.training:
-                self.batch.add(name)
+                self.batch[name] += inputs[0].shape[0]
         return record
 
     def begin_batch(self):
@@ -28,6 +31,7 @@ class ExpertActivity:
 
     def finish_step(self):
         self.active.update(self.batch)
+        self.counts.update(self.batch)
 
     def close(self):
         for handle in self.handles:

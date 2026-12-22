@@ -1,3 +1,4 @@
+from queue import Queue
 from pathlib import Path
 from typing import Callable, Dict, Tuple, Union, List, Type, Any
 from argparse import Namespace
@@ -86,6 +87,15 @@ class Trainer():
         self.datasets = datasets
         self.local_dataset_split_ids = get_dataset(self.args, self.datasets['train'], mode=self.args.split.mode)
 
+        if hasattr(self.server, 'prepare_split'):
+            self.local_dataset_split_ids = self.server.prepare_split(
+                self.local_dataset_split_ids, self.datasets)
+        elif self.args.server.get('reserve_size', 0):
+            # Opt-in matching partition for the proposed method / other controls.
+            from servers.expert_compare import reserve_examples
+            self.local_dataset_split_ids, _ = reserve_examples(
+                self.local_dataset_split_ids, self.args.server.reserve_size, self.args.seed)
+
         test_loader = DataLoader(self.datasets["test"],
                                 batch_size=args.evaler.batch_size if args.evaler.batch_size > 0 else args.batch_size,
                                 shuffle=False, num_workers=args.num_workers)
@@ -142,7 +152,9 @@ class Trainer():
             client.setup(**setup_inputs)
             # Local Training
             local_model, local_loss_dict = client.local_train(global_epoch=task['global_epoch'])
-            if getattr(self.server, 'semantic_bias_enabled', False):
+            if getattr(self.server, 'needs_counts', False):
+                result_queue.put((local_model, local_loss_dict, client.dispatch_counts))
+            elif getattr(self.server, 'semantic_bias_enabled', False):
                 result_queue.put((local_model, local_loss_dict, client.active_experts, client.expert_class_mass))
             elif getattr(self.server, 'active_expert_aggregation', False):
                 result_queue.put((local_model, local_loss_dict, client.active_experts))
@@ -153,7 +165,9 @@ class Trainer():
 
     def train(self) -> Dict:
 
-        result_queue = mp.Manager().Queue()
+        # In-process comparisons need no multiprocessing manager or tensor IPC.
+        serial_compare = not self.args.multiprocessing and self.args.server.type == "ExpertCompare"
+        result_queue = Queue() if serial_compare else mp.Manager().Queue()
 
         M = max(int(self.participation_rate * self.num_clients), 1)
 
@@ -191,6 +205,8 @@ class Trainer():
             local_models = []
             active_mode = getattr(self.server, 'active_expert_aggregation', False)
             client_active_experts = []
+            count_mode = getattr(self.server, 'needs_counts', False)
+            dispatch_counts = []
             semantic_mode = getattr(self.server, "semantic_bias_enabled", False)
             client_class_mass = []
 
@@ -212,12 +228,14 @@ class Trainer():
                 if self.args.multiprocessing:
                     task_queues[i].put(task_queue_input)
                 else:
-                    task_queue = mp.Queue()
+                    task_queue = Queue() if serial_compare else mp.Queue()
                     task_queue.put(task_queue_input)
                     self.local_update(self.device, task_queue, result_queue)
 
                     result = result_queue.get()
                     local_state_dict, local_loss_dict = result[:2]
+                    if count_mode:
+                        dispatch_counts.append(result[2])
                     if active_mode:
                         client_active_experts.append(result[2])
                     if semantic_mode:
@@ -237,6 +255,8 @@ class Trainer():
                     # Retrieve results from the queue
                     result = result_queue.get()
                     local_state_dict, local_loss_dict = result[:2]
+                    if count_mode:
+                        dispatch_counts.append(result[2])
                     if active_mode:
                         client_active_experts.append(result[2])
                     if semantic_mode:
@@ -256,6 +276,11 @@ class Trainer():
 
             # Server-side
             aggregate_kwargs = {}
+            if count_mode:
+                aggregate_kwargs['counts'] = dispatch_counts
+            if getattr(self.server, 'method', None) == 'fed_moe':
+                aggregate_kwargs['probe_weights'] = self.server.probe_weights(
+                    self.model, local_weights, self.eval_device)
             if active_mode:
                 aggregate_kwargs = dict(client_active_experts=client_active_experts,
                                         previous_model_dict=prev_model_weight)

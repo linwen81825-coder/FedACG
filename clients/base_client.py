@@ -170,8 +170,10 @@ class Client():
         if global_epoch % 50 == 0:
             print(self.weights)
 
+        comparison = self.args.server.get('type') == 'ExpertCompare'
+        track = comparison and self.args.server.method in ('ddome', 'fedvla')
         activity = (ExpertActivity(self.model)
-                    if self.args.server.get('expert_aggregation', 'equal') == 'active'
+                    if track or self.args.server.get('expert_aggregation', 'equal') == 'active'
                     else None)
         self.active_experts = frozenset()
         semantics = (ExpertSemantics(self.model)
@@ -226,6 +228,7 @@ class Client():
 
         if activity is not None:
             self.active_experts = activity.close()
+            self.dispatch_counts = dict(activity.counts)
         if semantics is not None:
             self.expert_class_mass = semantics.close()
 
