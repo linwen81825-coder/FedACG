@@ -1,3 +1,4 @@
+from queue import Queue
 from pathlib import Path
 from typing import Callable, Dict, Tuple, Union, List, Type, Any
 from argparse import Namespace
@@ -139,9 +140,14 @@ class Trainer():
             if self.args.client.get('Dyn'):
                 setup_inputs['past_local_deltas'] = self.past_local_deltas
                 setup_inputs['user'] = task['client_idx']
+            if hasattr(self.server, 'client_state'):
+                setup_inputs['state_dict'] = self.server.client_state(client, task['state_dict'])
             client.setup(**setup_inputs)
             # Local Training
-            local_model, local_loss_dict = client.local_train(global_epoch=task['global_epoch'])
+            if hasattr(self.server, 'train_client'):
+                local_model, local_loss_dict = self.server.train_client(client, task['global_epoch'])
+            else:
+                local_model, local_loss_dict = client.local_train(global_epoch=task['global_epoch'])
             if getattr(self.server, 'semantic_bias_enabled', False):
                 result_queue.put((local_model, local_loss_dict, client.active_experts, client.expert_class_mass))
             elif getattr(self.server, 'active_expert_aggregation', False):
@@ -153,7 +159,8 @@ class Trainer():
 
     def train(self) -> Dict:
 
-        result_queue = mp.Manager().Queue()
+        serial_baseline = hasattr(self.server, "train_client") and not self.args.multiprocessing
+        result_queue = Queue() if serial_baseline else mp.Manager().Queue()
 
         M = max(int(self.participation_rate * self.num_clients), 1)
 
@@ -212,7 +219,7 @@ class Trainer():
                 if self.args.multiprocessing:
                     task_queues[i].put(task_queue_input)
                 else:
-                    task_queue = mp.Queue()
+                    task_queue = Queue() if serial_baseline else mp.Queue()
                     task_queue.put(task_queue_input)
                     self.local_update(self.device, task_queue, result_queue)
 

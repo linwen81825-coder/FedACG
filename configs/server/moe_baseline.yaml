@@ -1,0 +1,6 @@
+type: MoEBaseline
+momentum: -1
+method: fedmoe_da
+peers: 5
+temperature: 1.0
+subset: 2

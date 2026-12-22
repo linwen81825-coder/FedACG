@@ -154,6 +154,7 @@ class Client():
 
     def local_train(self, global_epoch, **kwargs):
         self.global_epoch = global_epoch
+        on_step = kwargs.get('on_step')
 
         self.model.to(self.device)
         self.global_model.to(self.device)
@@ -205,15 +206,19 @@ class Client():
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), 10)
                     # A decrease in AMP scale signals a skipped optimizer step.
                     # Only count routed experts when the local step succeeds.
-                    previous_scale = scaler.get_scale() if (activity is not None or semantics is not None) else None
+                    previous_scale = scaler.get_scale() if (activity is not None or semantics is not None or on_step is not None) else None
                     scaler.step(self.optimizer)
                     scaler.update()
+                    if on_step is not None and scaler.get_scale() >= previous_scale:
+                        on_step()
                     if activity is not None and scaler.get_scale() >= previous_scale:
                         activity.finish_step()
                     if semantics is not None and scaler.get_scale() >= previous_scale:
                         semantics.finish_step()
 
                 except Exception as e:
+                    if self.args.server.get('type') == 'MoEBaseline':
+                        raise
                     print(e)
 
                 loss_meter.update(loss.item(), images.size(0))
