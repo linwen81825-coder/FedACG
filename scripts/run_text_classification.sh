@@ -18,7 +18,7 @@ rounds="${ROUNDS:-1000}"
 epochs="${EPOCHS:-5}"
 model="${MODEL:-switch_base8_text}"
 case "$model" in
-  switch_base8_text) batch="${BATCH:-8}"; eval_batch="${EVAL_BATCH:-16}"; prefix=SwitchBase8Text_Scratch_Top2 ;;
+  switch_base8_text) batch="${BATCH:-8}"; eval_batch="${EVAL_BATCH:-16}"; prefix=SwitchBase8Text_Scratch_Top2_SharedCLS ;;
   text_switch_transformer) batch="${BATCH:-50}"; eval_batch="${EVAL_BATCH:-128}"; prefix=TextSwitch ;;
   *) echo "Expected MODEL=switch_base8_text or text_switch_transformer" >&2; exit 2 ;;
 esac
@@ -59,7 +59,7 @@ python -u federated_train.py "${algorithm[@]}" \
   "dataset=$dataset" "dataset.path=${DATA_PATH:-./data}" \
   "dataset.client_path=${CLIENT_PATH:-./client_data}" dataset.download=False \
   "model=$model" model.pretrained=False load_model_path=False "model.vocab_size=$vocab" "model.max_length=$max_length" \
-  model.expert_classifier=True "evaler.batch_size=$eval_batch" "output_model_path=$prefix.pt" \
+  "evaler.batch_size=$eval_batch" "output_model_path=$prefix.pt" \
   ablation.train=all split.mode=dirichlet "split.alpha=$alpha" split.unbalanced=False \
   "trainer.num_clients=$clients" "trainer.participation_rate=$rate" \
   "trainer.global_rounds=$rounds" "trainer.local_epochs=$epochs" \

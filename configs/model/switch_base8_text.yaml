@@ -6,5 +6,5 @@ max_length: 128
 pad_token_id: 0
 num_experts: 8
 top_k: 2
-expert_classifier: true
+expert_classifier: false
 dropout: 0.1

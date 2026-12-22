@@ -10,16 +10,18 @@ class TextTop2(TopKMoE):
     """Use Switch FFNs with the existing masked dispatch and observer interface."""
     sparse_only = True
 
-    def __init__(self, mlp, num_classes=None):
+    def __init__(self, mlp, *, final_layer, num_classes=None):
         # Reuse the initialized Switch modules instead of creating a second bank.
         nn.Module.__init__(self)
         self.router = mlp.router.classifier
         self.num_experts = len(mlp.experts)
         self.top_k = 2
         self.num_classes = num_classes
-        self.cls_only = num_classes is not None
+        # Only the final CLS output reaches either classifier. Other positions
+        # still contribute to load balancing, but not final-layer class mass.
+        self.cls_only = final_layer
         experts = [mlp.experts[f"expert_{i}"] for i in range(self.num_experts)]
-        if self.cls_only:
+        if self.num_classes is not None:
             experts = [ExpertWithClassifier(e, self.router.in_features, num_classes)
                        for e in experts]
         self.experts = nn.ModuleList(experts)
@@ -29,7 +31,7 @@ class TextTop2(TopKMoE):
         # The HF feed-forward wrapper expects only the residual branch tensor.
         result = super().forward(tokens, token_mask=self.mask)
         self.aux = result[1]
-        if self.cls_only:
+        if self.num_classes is not None:
             self.scores = result[2]
         return result[0]
 
@@ -40,7 +42,7 @@ class SwitchBase8Text(nn.Module):
 
     def __init__(self, args, num_classes, vocab_size=16000, max_length=128,
                  pad_token_id=0, pretrained=False, num_experts=8, top_k=2,
-                 dropout=0.1, name=None, l2_norm=False, expert_classifier=True):
+                 dropout=0.1, name=None, l2_norm=False, expert_classifier=False):
         super().__init__()
         if pretrained or num_experts != 8 or top_k != 2 or l2_norm:
             raise ValueError("SwitchBase8Text requires scratch initialization, 8 experts, Top-2 and l2_norm=False")
@@ -75,7 +77,8 @@ class SwitchBase8Text(nn.Module):
             ff = block.layer[-1]
             if isinstance(ff.mlp, SwitchTransformersSparseMLP):
                 classify = expert_classifier and i == self.depth - 1
-                ff.mlp = TextTop2(ff.mlp, num_classes if classify else None)
+                ff.mlp = TextTop2(ff.mlp, final_layer=i == self.depth - 1,
+                                  num_classes=num_classes if classify else None)
         if len(self.moe_layers) != 6 or self.moe_layers[-1] is not self.encoder.block[-1].layer[-1].mlp:
             raise RuntimeError("Expected six alternating sparse layers ending at layer 12")
 

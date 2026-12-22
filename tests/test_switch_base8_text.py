@@ -19,6 +19,11 @@ class ScratchTextTest(unittest.TestCase):
         self.assertEqual(model.depth, 12)
         groups = switch_expert_parameter_groups(model)
         self.assertEqual(len(groups), 48)
+        self.assertFalse(model.expert_classifier)
+        self.assertEqual(model.head.weight.shape, (4, 768))
+        self.assertEqual({k for k in model.state_dict() if "head." in k},
+                         {"head.weight", "head.bias"})
+        self.assertFalse(set().union(*groups.values()) & {"head.weight", "head.bias"})
         self.assertEqual(len(model.moe_layers), 6)
         self.assertTrue(all(m.top_k == 2 for m in model.moe_layers))
         ids = torch.tensor([[2, 3], [4, 0]], dtype=torch.int32)
@@ -47,8 +52,13 @@ class ScratchTextTest(unittest.TestCase):
         try:
             out = model(padded)
             self.assertEqual(counts, [10] * 6)  # (three words + two CLS) x two
-            loss = torch.nn.functional.cross_entropy(out["logit"], labels) + .01 * out["aux_loss"]
+            torch.testing.assert_close(out["logit"], model.head(out["feature"]))
+            loss = torch.nn.functional.cross_entropy(out["logit"], labels)
             loss.backward()
+            self.assertGreater(model.head.weight.grad.norm().item(), 0)
+            self.assertGreater(model.moe_layers[-1].router.weight.grad.norm().item(), 0)
+            self.assertTrue(any(e.wo.weight.grad is not None and e.wo.weight.grad.abs().sum() > 0
+                                for e in model.moe_layers[-1].experts))
             activity.finish_step()
             semantics.finish_step()
         finally:
@@ -57,7 +67,7 @@ class ScratchTextTest(unittest.TestCase):
             active = activity.close()
             mass = semantics.close()
         self.assertTrue(set(mass) <= active <= set(groups))
-        # Last layer counts only the two CLS tokens for its expert heads.
+        # Last layer counts only the two CLS tokens for the shared classifier.
         self.assertAlmostEqual(sum(map(sum, mass.values())), 5 * 5 + 2, places=4)
         for layer in model.moe_layers:
             self.assertTrue(torch.isfinite(layer.router.weight.grad).all())

@@ -63,8 +63,11 @@ The maximum sequence length is 128 including the model's own CLS token.
 The last 127 input positions include real tokens and right-padding as needed.
 Padding keys are masked in attention, padding is excluded from expert dispatch
 and load balancing, and its routing mass is zero for semantic statistics.
-The final MoE still uses the same CLS-only semantic statistics and
-gate-weighted independent expert classifiers as the original text model.
+One shared linear classifier maps the final normalized CLS representation to
+class logits. Its weight and bias use shared-parameter aggregation. The final
+MoE records CLS-only semantic statistics because only CLS feeds the classifier.
+Keep semantic_scope=all for Proposed. Start a new run for the shared head,
+as older expert-head checkpoints use different parameter names.
 
 ## Runs
 
@@ -89,7 +92,7 @@ proximal loss, but the same model and auxiliary loss. Equal uses standard
 FedACG with semantic correction disabled and is the direct ablation of
 Proposed.
 
-Logs are stored under `logs/SwitchBase8Text_Scratch_Top2_*.log`. Checkpoints use the existing
+Logs are stored under `logs/SwitchBase8Text_Scratch_Top2_SharedCLS_*.log`. Checkpoints use the existing
 FedACG path convention. Run the two methods for the same dataset only after
 the first has produced its client split; the original split writer is not
 concurrency-safe. Re-create partitions if the underlying record order changes.
