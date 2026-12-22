@@ -182,6 +182,34 @@ If all selected clients activate every expert, both methods are equivalent.
 Start both experiments from scratch: the original checkpoint format saves
 model weights but does not restore server momentum.
 
+## Switch-Base-8 for images (Top-2)
+
+Install `pip install transformers==4.48.3` alongside the project dependencies
+(tested with PyTorch 2.6). Use the existing CIFAR input pipeline:
+
+```bash
+# One round, two clients, one local epoch
+bash scripts/run_switch_base8_vision.sh equal 0 trainer.global_rounds=1 trainer.local_epochs=1 trainer.participation_rate=0.02
+# Full runs, choose one
+bash scripts/run_switch_base8_vision.sh equal 0
+bash scripts/run_switch_base8_vision.sh active 0
+```
+
+Set DATA_ROOT to the CIFAR directory (default ./data) and optionally
+SWITCH_CHECKPOINT to a local Hugging Face google/switch-base-8 directory.
+Extra Hydra overrides follow the GPU ID. Use a distinct exp_name for saved runs.
+The example keeps 100 clients, 5% participation and alpha=0.1, with train/eval
+batches of 8/16. These are starting settings, not tuned hyperparameters.
+Full fine-tuning is memory intensive. Clients are instantiated on demand,
+but each participant still adds a model and a delta to server RAM.
+
+Only the text-pretrained encoder is transferred. A new 4x4 RGB patch projection,
+learned 2D position grid and linear head are trained with the backbone.
+All patches are mean-pooled. Each sparse layer reuses the pretrained router and
+eight FFNs, dispatches each patch to two experts without capacity dropping,
+and normalizes the selected logits with softmax. The original vision model
+remains available as model=switch_transformer. No text tokenizer is required.
+
 ## 📝 Citation 
 
 If you use this code in a publication, please cite our paper.
@@ -194,4 +222,3 @@ If you use this code in a publication, please cite our paper.
   year = {2024},
  }
  ```
-

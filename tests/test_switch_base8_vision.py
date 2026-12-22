@@ -1,0 +1,65 @@
+import tempfile
+import unittest
+from copy import deepcopy
+
+import torch
+from transformers import SwitchTransformersConfig, SwitchTransformersForConditionalGeneration
+
+from models.switch_base8 import SwitchBase8Vision
+from models.expert_parameters import switch_expert_parameter_groups
+from clients.expert_activity import ExpertActivity
+from clients.expert_semantics import ExpertSemantics
+
+
+class SwitchVisionTest(unittest.TestCase):
+    def test_top2(self):
+        torch.manual_seed(7)
+        cfg = SwitchTransformersConfig(
+            vocab_size=64, d_model=16, d_ff=32, d_kv=4, num_heads=4,
+            num_layers=4, num_decoder_layers=4, num_sparse_encoder_layers=2,
+            num_sparse_decoder_layers=2, num_experts=8, dropout_rate=0.0,
+        )
+        source = SwitchTransformersForConditionalGeneration(cfg)
+        with tempfile.TemporaryDirectory() as folder:
+            source.save_pretrained(folder)
+            model = SwitchBase8Vision(None, 10, checkpoint=folder)
+        groups = switch_expert_parameter_groups(model)
+        self.assertEqual(len(groups), 16)
+        self.assertTrue(all(k in model.state_dict() for keys in groups.values() for k in keys))
+        self.assertFalse(any('embed_tokens' in k or 'decoder' in k for k in model.state_dict()))
+        original = source.encoder.block[1].layer[-1].mlp
+        layer = model.routers[0]
+        torch.testing.assert_close(layer.router.weight, original.router.classifier.weight)
+        for i in range(8):
+            torch.testing.assert_close(layer.experts[i].wi.weight, original.experts[f'expert_{i}'].wi.weight)
+
+        # Force two known experts on a single token and verify the exact mixture.
+        x = torch.ones(1, 1, 16)
+        with torch.no_grad():
+            layer.router.weight.zero_()
+            layer.router.weight[:2, 0] = torch.tensor([2., 1.])
+        y = layer(x)
+        a, b = torch.tensor([2., 1.]).softmax(0)
+        torch.testing.assert_close(y, a * layer.experts[0](x) + b * layer.experts[1](x))
+        y.sum().backward()
+        self.assertEqual([i for i, e in enumerate(layer.experts) if e.wi.weight.grad is not None], [0, 1])
+        self.assertGreater(layer.router.weight.grad.abs().sum().item(), 0)
+        model.zero_grad()
+        activity, semantics = ExpertActivity(model), ExpertSemantics(model)
+        labels = torch.tensor([1, 3])
+        semantics.begin_batch(labels)
+        out = model(torch.randn(2, 3, 32, 32))
+        self.assertEqual(out["logit"].shape, (2, 10))
+        loss = torch.nn.functional.cross_entropy(out["logit"], labels) + 0.01 * out["aux_loss"]
+        loss.backward()
+        self.assertTrue(torch.isfinite(model.patch_embed.proj.weight.grad).all())
+        activity.finish_step()
+        semantics.finish_step()
+        mass = semantics.close()
+        self.assertEqual(activity.close(), set(mass))
+        self.assertAlmostEqual(sum(map(sum, mass.values())), 2 * 64 * 2, places=3)
+        self.assertEqual(deepcopy(model).eval()(torch.randn(1, 3, 64, 64))["logit"].shape, (1, 10))
+
+
+if __name__ == "__main__":
+    unittest.main()

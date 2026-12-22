@@ -1,0 +1,8 @@
+name: SwitchBase8Vision
+pretrained: true
+checkpoint: google/switch-base-8
+patch_size: 4
+base_grid_size: 8
+num_experts: 8
+top_k: 2
+l2_norm: false

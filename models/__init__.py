@@ -13,3 +13,4 @@ from models.ShuffleNet import *
 from models.switch_transformer import *
 
 from models.build import build_encoder
+from models.switch_base8 import SwitchBase8Vision
