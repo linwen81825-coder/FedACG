@@ -32,7 +32,7 @@ class SwitchBase8Vision(nn.Module):
 
     def __init__(self, args, num_classes, checkpoint="google/switch-base-8",
                  patch_size=4, base_grid_size=8, num_experts=8, top_k=2,
-                 pretrained=False, name=None, l2_norm=False):
+                 pretrained=False, name=None, l2_norm=False, scratch_width=384):
         super().__init__()
         if num_experts != 8 or top_k != 2 or l2_norm:
             raise ValueError("Expected Switch-Base-8, Top-2 and a linear head")
@@ -51,10 +51,14 @@ class SwitchBase8Vision(nn.Module):
             if missing or info["mismatched_keys"]:
                 raise ValueError(f"Incomplete encoder: {missing}, {info['mismatched_keys']}")
         else:
+            # Preserve a 64-dimensional attention head and a 4x FFN expansion.
+            if scratch_width not in (384, 768):
+                raise ValueError("scratch_width must be 384 (Plan B) or 768 (original)")
             # Build locally, without fetching even a config from the Hub.
             # The unused vocabulary embedding is discarded immediately below.
             config = SwitchTransformersConfig(
-                vocab_size=1, d_model=768, d_ff=3072, d_kv=64, num_heads=12,
+                vocab_size=1, d_model=scratch_width, d_ff=4 * scratch_width,
+                d_kv=64, num_heads=scratch_width // 64,
                 num_layers=12, num_sparse_encoder_layers=6, num_experts=8,
                 dropout_rate=0.1, router_jitter_noise=0.0, router_bias=False,
                 feed_forward_proj="relu", use_cache=False,

@@ -20,10 +20,36 @@ class SwitchVisionTest(unittest.TestCase):
             side_effect=AssertionError("unexpected checkpoint load"),
         ):
             model = SwitchBase8Vision(None, 10)
+            original = SwitchBase8Vision(None, 10, scratch_width=768)
+        self.assertEqual(sum(p.numel() for p in original.parameters()), 283266442)
+        cfg = model.encoder.config
+        self.assertEqual((cfg.d_model, cfg.d_ff, cfg.num_heads, cfg.d_kv), (384, 1536, 6, 64))
+        self.assertEqual(len(model.routers), 6)
+        self.assertTrue(all(m.top_k == 2 and len(m.experts) == 8 for m in model.routers))
         self.assertEqual(model.depth, 12)
         self.assertEqual(len(switch_expert_parameter_groups(model)), 48)
-        self.assertEqual(sum(p.numel() for p in model.parameters()), 283266442)
+        self.assertEqual(sum(p.numel() for p in model.parameters()), 70854346)
         self.assertTrue(all(p.requires_grad for p in model.parameters()))
+
+    def test_plan_b_classification(self):
+        torch.manual_seed(42)
+        model = SwitchBase8Vision(None, 10)
+        labels = torch.tensor([1, 7])
+        observer = ExpertSemantics(model)
+        observer.begin_batch(labels)
+        result = model(torch.randn(2, 3, 32, 32))
+        observer.finish_step()
+        mass = observer.close()
+        self.assertTrue(set(mass) <= set(switch_expert_parameter_groups(model)))
+        self.assertAlmostEqual(sum(map(sum, mass.values())), 2 * 64 * 6, places=2)
+        self.assertEqual(result["feature"].shape, (2, 384))
+        self.assertEqual(result["logit"].shape, (2, 10))
+        self.assertTrue(torch.isfinite(result["aux_loss"]))
+        torch.nn.functional.cross_entropy(result["logit"], labels).backward()
+        for layer in model.routers:
+            self.assertGreater(layer.router.weight.grad.norm().item(), 0)
+            self.assertTrue(any(e.wi.weight.grad is not None and e.wi.weight.grad.norm() > 0
+                                for e in layer.experts))
 
     def test_top2(self):
         torch.manual_seed(7)

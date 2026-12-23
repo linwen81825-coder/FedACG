@@ -9,13 +9,19 @@ cd "$(dirname "$0")/.."
 export CUDA_VISIBLE_DEVICES="${2:-0}"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 init=scratch
+width=384
+correction=off
 for option in "${@:3}"; do
   case "${option,,}" in
+    model.scratch_width=*) width="${option#*=}" ;;
+    server.expert_semantic_bias=true) correction=on ;;
+    server.expert_semantic_bias=false) correction=off ;;
     model.pretrained=true) init=pretrained ;;
     model.pretrained=false) init=scratch ;;
   esac
 done
-name="FedACG_SwitchBase8Vision_top2_${init}_${aggregation}"
+if [[ "$init" == scratch ]]; then init="scratch_w${width}"; fi
+name="FedACG_SwitchBase8Vision_top2_${init}_${aggregation}_bias${correction}"
 mkdir -p logs
 echo "GPU $CUDA_VISIBLE_DEVICES | $name | logs/$name.log"
 python -u federated_train.py \

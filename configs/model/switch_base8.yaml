@@ -1,5 +1,7 @@
 name: SwitchBase8Vision
 pretrained: false
+# Plan B: 384 / 1536 / 6 heads. Use 768 for original scratch runs.
+scratch_width: 384
 checkpoint: google/switch-base-8
 patch_size: 4
 base_grid_size: 8

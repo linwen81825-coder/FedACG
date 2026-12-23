@@ -182,7 +182,15 @@ If all selected clients activate every expert, both methods are equivalent.
 Start both experiments from scratch: the original checkpoint format saves
 model weights but does not restore server momentum.
 
-## Switch-Base-8 for images (Top-2)
+## Switch-Base-8 image variants (Top-2)
+
+The default scratch model uses Plan B with width 384, FFN size 1536 and
+six 64-dimensional attention heads. It retains 12 encoder layers, six MoE
+layers and eight experts per MoE layer. For CIFAR-10 this gives 70,854,346
+parameters. Append `model.scratch_width=768` to reproduce the original
+283,266,442-parameter model. Pretrained runs use the checkpoint dimensions.
+Start new runs for Plan B. Width-768 checkpoints are incompatible with it.
+Use distinct experiment names when calling federated_train.py directly.
 
 Install `pip install transformers==4.48.3` alongside the project dependencies
 (tested with PyTorch 2.6). Use the existing CIFAR input pipeline:
