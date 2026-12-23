@@ -11,16 +11,27 @@ from models.switch_base8_text import SwitchBase8Text
 
 
 class ScratchTextTest(unittest.TestCase):
+    def test_widths(self):
+        with torch.device("meta"):
+            for width in (384, 768):
+                model = SwitchBase8Text(None, 2, scratch_width=width)
+                self.assertEqual(model.head.in_features, width)
+                self.assertEqual(len(switch_expert_parameter_groups(model)), 48)
+                self.assertEqual(model.encoder.config.d_ff, 4 * width)
+                self.assertEqual(model.encoder.config.num_heads * 64, width)
+
     def test_scratch_top2(self):
         torch.manual_seed(7)
         with patch("transformers.SwitchTransformersEncoderModel.from_pretrained",
                    side_effect=AssertionError("unexpected pretrained model")):
             model = SwitchBase8Text(None, 4, vocab_size=32, max_length=8)
         self.assertEqual(model.depth, 12)
+        cfg = model.encoder.config
+        self.assertEqual((cfg.d_model, cfg.d_ff, cfg.num_heads, cfg.d_kv), (384, 1536, 6, 64))
         groups = switch_expert_parameter_groups(model)
         self.assertEqual(len(groups), 48)
         self.assertFalse(model.expert_classifier)
-        self.assertEqual(model.head.weight.shape, (4, 768))
+        self.assertEqual(model.head.weight.shape, (4, 384))
         self.assertEqual({k for k in model.state_dict() if "head." in k},
                          {"head.weight", "head.bias"})
         self.assertFalse(set().union(*groups.values()) & {"head.weight", "head.bias"})

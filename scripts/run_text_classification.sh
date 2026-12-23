@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bash scripts/run_text_classification.sh proposed dbpedia_14 0
 # Optional environment overrides: DATA_PATH, CLIENT_PATH, ROUNDS, EPOCHS, RATE,
-# CLIENTS, BATCH, EVAL_BATCH, MODEL, ALPHA, SEED, VOCAB_SIZE, MAX_LENGTH, DECAY, RIDGE, WARMUP,
+# CLIENTS, BATCH, EVAL_BATCH, MODEL, WIDTH, ALPHA, SEED, VOCAB_SIZE, MAX_LENGTH, DECAY, RIDGE, WARMUP,
 # STRENGTH, MAX_RATIO, AUX, LR, LR_DECAY. Extra Hydra overrides go after GPU.
 set -euo pipefail
 method="${1:-proposed}"
@@ -17,8 +17,17 @@ clients="${CLIENTS:-100}"
 rounds="${ROUNDS:-1000}"
 epochs="${EPOCHS:-5}"
 model="${MODEL:-switch_base8_text}"
+model_args=()
 case "$model" in
-  switch_base8_text) batch="${BATCH:-8}"; eval_batch="${EVAL_BATCH:-16}"; prefix=SwitchBase8Text_Scratch_Top2_SharedCLS ;;
+  switch_base8_text)
+    width="${WIDTH:-384}"
+    for option in "${@:4}"; do
+      if [[ "$option" == model.scratch_width=* ]]; then width="${option#*=}"; fi
+    done
+    case "$width" in 384|768) ;; *) echo "Expected WIDTH=384 or 768" >&2; exit 2 ;; esac
+    model_args=("model.scratch_width=$width")
+    batch="${BATCH:-8}"; eval_batch="${EVAL_BATCH:-16}"
+    prefix="SwitchBase8Text_Scratch_Top2_SharedCLS_W${width}" ;;
   text_switch_transformer) batch="${BATCH:-50}"; eval_batch="${EVAL_BATCH:-128}"; prefix=TextSwitch ;;
   *) echo "Expected MODEL=switch_base8_text or text_switch_transformer" >&2; exit 2 ;;
 esac
@@ -58,7 +67,7 @@ echo "GPU $CUDA_VISIBLE_DEVICES | $name | logs/$name.log"
 python -u federated_train.py "${algorithm[@]}" \
   "dataset=$dataset" "dataset.path=${DATA_PATH:-./data}" \
   "dataset.client_path=${CLIENT_PATH:-./client_data}" dataset.download=False \
-  "model=$model" model.pretrained=False load_model_path=False "model.vocab_size=$vocab" "model.max_length=$max_length" \
+  "model=$model" "${model_args[@]}" model.pretrained=False load_model_path=False "model.vocab_size=$vocab" "model.max_length=$max_length" \
   "evaler.batch_size=$eval_batch" "output_model_path=$prefix.pt" \
   ablation.train=all split.mode=dirichlet "split.alpha=$alpha" split.unbalanced=False \
   "trainer.num_clients=$clients" "trainer.participation_rate=$rate" \

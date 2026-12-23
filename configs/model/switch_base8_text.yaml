@@ -1,5 +1,6 @@
 name: SwitchBase8Text
 pretrained: false
+scratch_width: 384  # Plan B. Use 768 for the original full-width model.
 l2_norm: false
 vocab_size: 16000
 max_length: 128

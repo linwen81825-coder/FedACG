@@ -42,7 +42,8 @@ class SwitchBase8Text(nn.Module):
 
     def __init__(self, args, num_classes, vocab_size=16000, max_length=128,
                  pad_token_id=0, pretrained=False, num_experts=8, top_k=2,
-                 dropout=0.1, name=None, l2_norm=False, expert_classifier=False):
+                 dropout=0.1, name=None, l2_norm=False, expert_classifier=False,
+                 scratch_width=384):
         super().__init__()
         if pretrained or num_experts != 8 or top_k != 2 or l2_norm:
             raise ValueError("SwitchBase8Text requires scratch initialization, 8 experts, Top-2 and l2_norm=False")
@@ -53,9 +54,11 @@ class SwitchBase8Text(nn.Module):
             SwitchTransformersSparseMLP,
         )
 
+        if scratch_width not in (384, 768):
+            raise ValueError("scratch_width must be 384 (Plan B) or 768 (original)")
         config = SwitchTransformersConfig(
-            vocab_size=vocab_size, pad_token_id=pad_token_id, d_model=768,
-            d_ff=3072, d_kv=64, num_heads=12, num_layers=12,
+            vocab_size=vocab_size, pad_token_id=pad_token_id, d_model=scratch_width,
+            d_ff=4 * scratch_width, d_kv=64, num_heads=scratch_width // 64, num_layers=12,
             num_sparse_encoder_layers=6, num_experts=8, num_selected_experts=2,
             dropout_rate=dropout, router_jitter_noise=0.0, router_bias=False,
             feed_forward_proj="relu", use_cache=False,

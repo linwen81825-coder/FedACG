@@ -14,10 +14,11 @@ class SemanticRegression:
         self.decay, self.ridge, self.warmup = decay, ridge, warmup
         self.strength, self.max_ratio = strength, max_ratio
         self.gram = self.cross = self.ref_sum = None
+        self.cross_scale = 1.
         self.mass = 0.
         self.rounds = 0
 
-    def step(self, p, y, raw, denominator, diagnose=False):
+    def step(self, p, y, raw, denominator, diagnose=False, out=None):
         """p/y: valid routed clients only. raw/denominator: original aggregation cohort.
 
         Returns a correction to subtract from the original aggregate. The
@@ -35,7 +36,8 @@ class SemanticRegression:
             return correction, info
         pbar = p.mean(axis=0)
         x = p - pbar
-        z = y - y.mean(axis=0)
+        if diagnose:
+            z = y - y.mean(axis=0)
         if self.mass > 0:
             q = self.ref_sum / self.mass
             info['drift'] = float(np.abs(pbar - q).sum() / 2)
@@ -46,8 +48,11 @@ class SemanticRegression:
                     # Only C x C solve; C x D cross stores sufficient statistics.
                     a = self.gram + np.eye(len(q), dtype=np.float32) * (self.ridge * self.mass)
                     # Compute correction without materializing a C x D fitted matrix.
+                    # Stored self.cross is actual_cross / self.cross_scale (lazy decay).
                     coeff = np.linalg.solve(a, (pbar - q) * (n / denominator))
-                    correction = self.strength * (coeff @ self.cross)
+                    correction = (coeff * np.float32(self.cross_scale)) @ self.cross
+                    if self.strength != 1.0:
+                        correction *= self.strength
                     if not np.isfinite(correction).all():
                         raise FloatingPointError('Nonfinite semantic correction')
                     info['ready'] = 1
@@ -56,10 +61,11 @@ class SemanticRegression:
                     limit = self.max_ratio * raw_norm
                     if norm > limit and norm > 0:
                         correction *= limit / norm
+                        norm = limit
                         info['clipped'] = 1
-                    info['ratio'] = float(np.linalg.norm(correction)) / max(raw_norm, 1e-12)
+                    info['ratio'] = norm / max(raw_norm, 1e-12)
                     if diagnose:
-                        pred = np.linalg.solve(a, x.T).T @ self.cross
+                        pred = (np.linalg.solve(a, x.T).T * np.float32(self.cross_scale)) @ self.cross
                         sst = float(np.sum(z * z))
                         if sst > 1e-20:
                             info['r2'] = 1. - float(np.sum((z - pred) ** 2)) / sst
@@ -74,14 +80,27 @@ class SemanticRegression:
             self.gram = np.zeros((p.shape[1], p.shape[1]), dtype=np.float32)
             self.cross = np.zeros((p.shape[1], y.shape[1]), dtype=np.float32)
             self.ref_sum = np.zeros(p.shape[1], dtype=np.float32)
+            self.cross_scale = 1.
+        if self.cross_scale < 1e-6:
+            # Materialize the decayed cross once every ~log(1e-6)/log(decay) rounds.
+            self.cross *= np.float32(self.cross_scale)
+            self.cross_scale = 1.
         self.gram *= self.decay
-        self.cross *= self.decay
+        self.cross_scale *= self.decay
         self.ref_sum *= self.decay
         self.mass = self.decay * self.mass + 1.
         self.ref_sum += pbar
         if n >= 2:
             self.gram += (x.T @ x) / n
-            self.cross += (x.T @ z) / n
+            # x has zero mean across clients, so x.T @ (y - y.mean(0)) == x.T @ y.
+            # actual_cross_new = decay * actual_old + x.T @ y / n
+            #                  = cross_scale * (cross_old + x.T @ y / (n * cross_scale)).
+            scaled_x = x.T * np.float32(1.0 / (n * self.cross_scale))
+            if out is not None and out.shape == (p.shape[1], y.shape[1]):
+                np.matmul(scaled_x, y, out=out)
+                self.cross += out
+            else:
+                self.cross += scaled_x @ y
             if np.any(x):
                 self.rounds += 1
         return correction, info

@@ -85,7 +85,7 @@ Substitute `ag_news`, `yelp_review_full` `emotion` or `sst2` for the dataset. Th
 configuration matches the original reference: 100 clients, 5% participation,
 Dirichlet 0.1 balanced, 1000 rounds, five local epochs, batch 8 (eval 16), SGD LR 0.01,
 LR decay 0.995, auxiliary 0.01, seed 0; 12 layers with MoE in layers 2/4/6/8/10/12,
-Top-2, hidden 768, 12 heads, expert hidden 3072, dropout 0.1. Proposed uses
+Top-2, hidden 384, 6 heads, FFN size 1536, dropout 0.1. Proposed uses
 FedACG momentum 0.85, semantic strength 1.0, cap 0.5, decay 0.95,
 ridge 0.001, warmup 10 and scope all. FedAvg uses no server momentum or
 proximal loss, but the same model and auxiliary loss. Equal uses standard
@@ -106,7 +106,16 @@ ROUNDS=2 EPOCHS=1 BATCH=16 MAX_LENGTH=32 VOCAB_SIZE=1000 \
 ```
 
 The smoke settings are only for validation, not a comparable formal run.
-Switch-Base-8 clients are created on demand. Server RAM still scales with the
+Plan B uses WIDTH=384 by default. For the previous model use WIDTH=768.
+The launcher includes the width in log and checkpoint paths. Do not load
+checkpoints across widths. Both use a shared CLS head and 48 experts.
+
+Serial Switch training reuses one client, reloading the broadcast state and
+resetting its optimizer per participant. CUDA runs keep the client on device
+and stage the broadcast once per round. FedAvg skips client deltas and the
+reference model. FedACG uses chunked proximal loss. Proposed parallelizes
+large expert regression groups and applies lazy decay to cross statistics.
+These changes follow image commit b1c1a3c. Server RAM still scales with the
 number of participants and, for Proposed, the semantic regression history.
 Adjust BATCH and EVAL_BATCH for GPU memory.
 Use identical data/architecture/batch settings for all compared methods.
@@ -117,6 +126,7 @@ into the text model.
 
 ```bash
 PYTHONPATH=. python tests/test_switch_base8_text.py
+PYTHONPATH=. python tests/test_text_speedups.py
 python tests/test_text_corpus.py
 PYTHONPATH=. python -m unittest discover -s tests -p 'test_text_switch_transformer.py'
 PYTHONPATH=. python -m unittest discover -s tests -p 'test_semantic_integration.py'

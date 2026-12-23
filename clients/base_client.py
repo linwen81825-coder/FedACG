@@ -25,6 +25,34 @@ from clients.expert_semantics import ExpertSemantics
 from clients.expert_lr import expert_optimizer_params, ExpertLRDiagnostics, validate_expert_lr_options
 
 
+def _chunked_prox_loss(model, fixed_params, skip_keys, chunk_elements=16 * 1024 * 1024):
+    """Sum((p - ref)^2) over parameters in fused foreach chunks (same math as per-parameter loop)."""
+    params = [(n, p) for n, p in model.named_parameters() if n not in skip_keys]
+    acc = params[0][1].new_zeros(())
+    chunk_p, chunk_r, numel = [], [], 0
+
+    def flush(cp, cr):
+        with autocast(enabled=False):
+            diffs = torch._foreach_sub(cp, cr)
+            norms = torch._foreach_norm(diffs, 2.0)
+        total = None
+        for t in norms:
+            term = t * t
+            total = term if total is None else total + term
+        return total
+
+    for n, param in params:
+        chunk_p.append(param)
+        chunk_r.append(fixed_params[n].detach())
+        numel += param.numel()
+        if numel >= chunk_elements:
+            acc = acc + flush(chunk_p, chunk_r)
+            chunk_p, chunk_r, numel = [], [], 0
+    if chunk_p:
+        acc = acc + flush(chunk_p, chunk_r)
+    return acc
+
+
 @CLIENT_REGISTRY.register()
 class Client():
 
@@ -32,6 +60,7 @@ class Client():
         self.args = args
         self.client_index = client_index
         self.model = model
+        self.pinned_to_device = False
         self.expert_fedavg_keys = (
             switch_expert_parameter_keys(model)
             if args.server.get('expert_momentum_mode', 'fixed') == 'fedavg'
@@ -43,11 +72,12 @@ class Client():
             if self.expert_lr_multiplier != 1.0 or self.expert_lr_log_interval > 0
             else frozenset()
         )
-        self.global_model =  copy.deepcopy(model)
-        for par in self.global_model.parameters():
-            par.requires_grad = False
-        self._prox_params = None
-        self._prox_reference = None
+        needs_global = (self.expert_lr_multiplier != 1.0 or self.expert_lr_log_interval > 0 or
+                        any(args.client.get(k) for k in ('prox_loss', 'MLB', 'NTD', 'Dyn')))
+        self.global_model = copy.deepcopy(model) if needs_global else None
+        if self.global_model is not None:
+            for par in self.global_model.parameters():
+                par.requires_grad = False
 
         self.criterion = nn.CrossEntropyLoss()
         if self.args.client.get('LC'):
@@ -55,6 +85,13 @@ class Client():
         self.decorr_criterion = FedDecorrLoss()
 
         return
+
+    def pin_to_device(self, device):
+        self.device = device
+        self.model.to(device)
+        if self.global_model is not None:
+            self.global_model.to(device)
+        self.pinned_to_device = True
 
     def setup(self, state_dict, device, local_dataset, local_lr, global_epoch, trainer, **kwargs):
 
@@ -120,7 +157,8 @@ class Client():
         self.model.load_state_dict(state_dict)
 
     def _update_global_model(self, state_dict):
-        self.global_model.load_state_dict(state_dict)
+        if self.global_model is not None:
+            self.global_model.load_state_dict(state_dict)
 
     def __repr__(self):
         print(f'{self.__class__} {self.client_index}, {"data : "+len(self.loader.dataset) if self.loader else ""}')
@@ -154,35 +192,15 @@ class Client():
             weights['Dyn'] = self.args.client.Dyn.weight
         return weights
 
-    def _prepare_prox_loss(self):
-        """Cache the proximal reference and parameters once per local round."""
-        if not self.args.client.get('prox_loss'):
-            self._prox_params = None
-            self._prox_reference = None
-            return
-        global_params = dict(self.global_model.named_parameters())
-        prox_params = []
-        prox_refs = []
-        for name, param in self.model.named_parameters():
-            if name in self.expert_fedavg_keys:
-                # In the hybrid mode, only shared parameters use FedACG prox.
-                continue
-            prox_params.append(param)
-            prox_refs.append(global_params[name].detach())
-        self._prox_params = prox_params
-        self._prox_reference = torch.cat([ref.reshape(-1) for ref in prox_refs])
-
-    def _prox_loss(self):
-        flat_params = torch.cat([param.reshape(-1) for param in self._prox_params])
-        return (flat_params - self._prox_reference).pow(2).sum()
-
     def local_train(self, global_epoch, **kwargs):
         self.global_epoch = global_epoch
 
-        self.model.to(self.device)
-        self.global_model.to(self.device)
-        self._prepare_prox_loss()
-        scaler = GradScaler(enabled=bool(self.args.use_amp) and self.device.type == 'cuda')
+        if not self.pinned_to_device:
+            self.model.to(self.device)
+            if self.global_model is not None:
+                self.global_model.to(self.device)
+        use_amp = bool(self.args.use_amp) and (isinstance(self.device, int) or torch.device(self.device).type == "cuda")
+        scaler = GradScaler(enabled=use_amp)
         start = time.time()
         loss_meter = AverageMeter('Loss', ':.2f')
         time_meter = AverageMeter('BatchTime', ':3.1f')
@@ -215,7 +233,7 @@ class Client():
                 if semantics is not None:
                     semantics.begin_batch(labels)
 
-                with autocast(enabled=self.args.use_amp):
+                with autocast(enabled=use_amp):
                     losses = self._algorithm(images, labels)
                     # for loss_key in losses:
                     #     if loss_key not in self.weights.keys():
@@ -254,8 +272,10 @@ class Client():
         if semantics is not None:
             self.expert_class_mass = semantics.close()
 
-        self.model.to('cpu')
-        self.global_model.to('cpu')
+        if not self.pinned_to_device:
+            self.model.to('cpu')
+            if self.global_model is not None:
+                self.global_model.to('cpu')
         if diagnostics is not None:
             diagnostics.finish(self.model, self.global_model, global_epoch, self.client_index)
             self.expert_lr_diagnostics = None
@@ -271,7 +291,9 @@ class Client():
 
 
         gc.collect()
-        
+        if self.pinned_to_device:
+            # A reused CPU client also needs a snapshot before the next load_state_dict.
+            return {k: v.detach().to('cpu', copy=True) for k, v in self.model.state_dict().items()}, loss_dict
         return self.model.state_dict(), loss_dict
     
 
@@ -287,7 +309,10 @@ class Client():
             losses['switch_aux'] = results['aux_loss']
         ## Weight L2 loss
         if self.args.client.get('prox_loss'):
-            losses["prox"] = self._prox_loss()
+            fixed_params = {n:p for n,p in self.global_model.named_parameters()}
+            # In the hybrid mode, only shared parameters use FedACG prox.
+            prox_loss = _chunked_prox_loss(self.model, fixed_params, self.expert_fedavg_keys)
+            losses["prox"] = prox_loss
 
         #FedLC
         if self.args.client.get('LC'):
@@ -338,5 +363,3 @@ class Client():
 
         del results
         return losses
-
-
