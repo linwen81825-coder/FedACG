@@ -19,6 +19,14 @@ import logging
 logger = logging.getLogger(__name__)
 
 import time, io, copy
+import ctypes
+
+
+def _malloc_trim():
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 from trainers.build import TRAINER_REGISTRY
 
@@ -87,6 +95,8 @@ class Trainer():
             client_type(self.args, client_index=c, model=copy.deepcopy(self.model))
             for c in range(self.num_clients)
         ]
+        # One reusable client object for serial lazy runs (avoids per-client deepcopy/device copies).
+        self._serial_client = None
         self.server = server
         if self.args.server.momentum > 0 or self.args.client.get('Dyn'):
             self.server.set_momentum(self.model)
@@ -119,6 +129,15 @@ class Trainer():
             self.past_local_deltas = {net_i: copy.deepcopy(local_g) for net_i in range(self.num_clients)}
 
 
+    def _ensure_serial_client(self, client_index):
+        if self._serial_client is None:
+            client = self.client_type(self.args, client_index=client_index,
+                                      model=copy.deepcopy(self.model))
+            if self.device.type == 'cuda' and hasattr(client, 'pin_to_device'):
+                client.pin_to_device(self.device)
+            self._serial_client = client
+        return self._serial_client
+
     def local_update(self, device, task_queue, result_queue):
         if self.args.multiprocessing:
             torch.cuda.set_device(device)
@@ -129,8 +148,13 @@ class Trainer():
             if task is None:
                 break
             idx = task['client_idx']
-            client = (self.client_type(self.args, client_index=idx, model=copy.deepcopy(self.model))
-                      if self.lazy_clients else self.clients[idx])
+            if self.lazy_clients and not self.args.multiprocessing:
+                client = self._ensure_serial_client(idx)
+                client.client_index = idx
+            elif self.lazy_clients:
+                client = self.client_type(self.args, client_index=idx, model=copy.deepcopy(self.model))
+            else:
+                client = self.clients[idx]
 
             local_dataset = DatasetSplitSubset(
                 self.datasets['train'],
@@ -166,8 +190,12 @@ class Trainer():
         # Keep large tensors out of /dev/shm for serial image Switch runs.
         serial_lazy = self.lazy_clients and not self.args.multiprocessing
         result_queue = Queue() if serial_lazy else mp.Manager().Queue()
+        if serial_lazy and self.device.type == 'cuda':
+            self._ensure_serial_client(0)
 
         M = max(int(self.participation_rate * self.num_clients), 1)
+        # Plain Server (FedAvg baseline) never reads local_deltas; skip the copies.
+        base_server_only = type(self.server).__name__ == 'Server'
 
         if self.args.multiprocessing:
             ngpus_per_node = torch.cuda.device_count()
@@ -185,7 +213,9 @@ class Trainer():
             self.lr_update(epoch=epoch)
 
             global_state_dict = copy.deepcopy(self.model.state_dict())
-            prev_model_weight = copy.deepcopy(self.model.state_dict())
+            prev_model_weight = (copy.deepcopy(self.model.state_dict())
+                                 if (getattr(self.server, 'active_expert_aggregation', False)
+                                     or self.frozen_ablation_keys) else None)
             
             # Select clients
             if self.participation_rate < 1.:
@@ -214,9 +244,14 @@ class Trainer():
 
             # Client-side
             start = time.time()
+            serial_state_gpu = None
+            if serial_lazy and self._serial_client is not None and self.device.type == 'cuda':
+                # One host->device copy per round instead of one per client.
+                serial_state_gpu = {k: v.detach().to(self.device)
+                                    for k, v in self.model.state_dict().items()}
             for i, client_idx in enumerate(selected_client_ids):
                 task_queue_input = {
-                    'state_dict': self.model.state_dict(),
+                    'state_dict': serial_state_gpu if serial_state_gpu is not None else self.model.state_dict(),
                     'client_idx': client_idx,
                     'local_lr': current_lr,
                     'global_epoch': epoch,
@@ -241,8 +276,13 @@ class Trainer():
 
                     for param_key in local_state_dict:
                         local_weights[param_key].append(local_state_dict[param_key])
-                        local_deltas[param_key].append(local_state_dict[param_key] - global_state_dict[param_key])
+                        if not base_server_only:
+                            local_deltas[param_key].append(local_state_dict[param_key] - global_state_dict[param_key])
 
+
+            if serial_state_gpu is not None:
+                task_queue_input = None
+                serial_state_gpu = None
 
             if self.args.multiprocessing:
                 for _ in range(len(selected_client_ids)):
@@ -261,7 +301,8 @@ class Trainer():
                     # If you want to save gpu memory, make sure that weights are not allocated to GPU
                     for param_key in local_state_dict:
                         local_weights[param_key].append(local_state_dict[param_key])
-                        local_deltas[param_key].append(local_state_dict[param_key] - global_state_dict[param_key])
+                        if not base_server_only:
+                            local_deltas[param_key].append(local_state_dict[param_key] - global_state_dict[param_key])
 
             logger.info(f"Global epoch {epoch}, Train End. Total Time: {time.time() - start:.2f}s")
 
@@ -304,7 +345,9 @@ class Trainer():
                 self.save_model(epoch=epoch)
 
             self.wandb_log(wandb_dict, step=epoch)
+            del local_weights, local_deltas, local_models, updated_global_state_dict
             gc.collect()
+            _malloc_trim()
 
 
         if self.args.multiprocessing:

@@ -23,6 +23,15 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+
+def _inplace_mean(tensors, count):
+    acc = tensors[0].clone()
+    for t in tensors[1:]:
+        acc.add_(t)
+    acc.div_(count)
+    return acc
+
+
 @SERVER_REGISTRY.register()
 class Server():
 
@@ -230,7 +239,7 @@ class ServerM(Server):
             return local_weights
 
         for param_key in local_weights:
-            local_weights[param_key] = sum(local_weights[param_key])/C
+            local_weights[param_key] = _inplace_mean(local_weights[param_key], C)
         if self.args.server.momentum>0:
 
             if not self.args.server.get('FedACG'): 
@@ -249,14 +258,12 @@ class ServerM(Server):
                     # Already averaged in local_weights; no server momentum.
                     continue
                 if self.expert_momentum is None:
-                    self.global_delta[param_key] = sum(local_deltas[param_key])/C
+                    self.global_delta[param_key] = _inplace_mean(local_deltas[param_key], C)
                 # The adjusted expert coefficient is used for this momentum
                 # update and the next round's lookahead. Shared keys still
                 # use the original base momentum.
                 coefficient = self._momentum_coefficient(param_key)
-                self.global_momentum[param_key] = (
-                    coefficient * self.global_momentum[param_key] + self.global_delta[param_key]
-                )
+                self.global_momentum[param_key].mul_(coefficient).add_(self.global_delta[param_key])
             
 
         return self._apply_semantic_corrections(local_weights, corrections)
@@ -265,9 +272,9 @@ class ServerM(Server):
         # FedACG model output and momentum innovation must use the same corrected delta.
         # The previous momentum/lookahead and all other parameters are unchanged.
         for key, bias in corrections.items():
-            local_weights[key] = local_weights[key] - bias
-            self.global_delta[key] = self.global_delta[key] - bias
-            self.global_momentum[key] = self.global_momentum[key] - bias
+            local_weights[key].sub_(bias)
+            self.global_delta[key].sub_(bias)
+            self.global_momentum[key].sub_(bias)
         return local_weights
 
 

@@ -1,6 +1,8 @@
 """Apply historical semantic regression only to trainable expert parameters."""
 import logging
+import threading
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -67,11 +69,23 @@ class ExpertSemanticBias:
             raise ValueError('Semantic bias requires aligned active masks')
         diagnose = self.interval > 0 and (round_index == 0 or
                    (round_index + 1) % self.interval == 0 or round_index + 1 == self.total_rounds)
-        corrections, summaries = {}, defaultdict(list)
-        for (name, part), keys in self.groups.items():
+        items = list(self.groups.items())
+        max_d = max(sum(deltas[k][0].numel() for k in keys) for _, keys in items)
+        workers = min(8, len(items)) if (len(items) > 1 and max_d >= 1_000_000) else 1
+        scratch = threading.local()
+
+        def out_view(dim):
+            buf = getattr(scratch, 'buf', None)
+            if buf is None:
+                buf = np.empty((self.num_classes, max_d), dtype=np.float32)
+                scratch.buf = buf
+            return buf[:, :dim]
+
+        def run_group(item):
+            (name, part), keys = item
             cohort = [i for i in range(count) if masks is None or name in masks[i]]
             if not cohort:
-                continue
+                return part, {}, []
             valid, profiles = [], []
             for i in cohort:
                 hist = metadata[i].get(name)
@@ -85,30 +99,58 @@ class ExpertSemanticBias:
                     valid.append(i)
             if not valid:
                 if diagnose:
-                    summaries[part].append(dict(valid=0, history=self.models[name, part].rounds,
-                                                ready=0, rank=0, r2=np.nan, drift=np.nan,
-                                                ratio=0., clipped=0, cosine=1., corr=np.nan,
-                                                cancellation=np.nan))
-                continue
-            def flatten(tensors):
-                return np.concatenate([t.detach().float().cpu().reshape(-1).numpy() for t in tensors])
-            y = np.stack([flatten([deltas[k][i] for k in keys]) for i in valid])
-            raw = flatten([sum(deltas[k][i] for i in cohort) / len(cohort) for k in keys])
+                    return part, {}, [dict(valid=0, history=self.models[name, part].rounds,
+                                           ready=0, rank=0, r2=np.nan, drift=np.nan,
+                                           ratio=0., clipped=0, cosine=1., corr=np.nan,
+                                           cancellation=np.nan)]
+                return part, {}, []
+            # Fill y directly into one preallocated contiguous buffer (avoids concat+stack copies).
+            sizes = [deltas[key][0].numel() for key in keys]
+            dim = sum(sizes)
+            y = np.empty((len(valid), dim), dtype=np.float32)
+            for row, i in enumerate(valid):
+                pos = 0
+                for key, size in zip(keys, sizes):
+                    t = deltas[key][i]
+                    arr = t.detach().to(dtype=torch.float32, device='cpu').contiguous().reshape(-1).numpy()
+                    y[row, pos:pos + size] = arr
+                    pos += size
+            if len(valid) == len(cohort):
+                raw = y.mean(axis=0)
+            else:
+                raw = np.concatenate([
+                    torch.stack([deltas[k][i] for i in cohort]).mean(0)
+                    .to(dtype=torch.float32, device='cpu').contiguous().reshape(-1).numpy()
+                    for k in keys])
             p = np.stack(profiles)
-            correction, info = self.models[name, part].step(p, y, raw, len(cohort), diagnose)
+            correction, info = self.models[name, part].step(
+                p, y, raw, len(cohort), diagnose, out=out_view(dim))
+            grp_corr = {}
             if info['ready'] and np.any(correction):
                 pos = 0
                 for key in keys:
                     ref = deltas[key][0]
                     size = ref.numel()
-                    corrections[key] = torch.from_numpy(correction[pos:pos+size].copy()).reshape_as(ref).to(ref)
+                    grp_corr[key] = torch.from_numpy(correction[pos:pos+size]).reshape_as(ref).to(ref)
                     pos += size
+            rows = []
             if diagnose:
                 info['corr'] = _pair_correlation(p, y)
                 individual_norms = np.linalg.norm(y, axis=1).sum()
                 info['cancellation'] = (1. - float(np.linalg.norm(y.sum(axis=0))) / individual_norms
                                         if individual_norms > 1e-20 else np.nan)
-                summaries[part].append(info)
+                rows.append(info)
+            return part, grp_corr, rows
+
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(run_group, items))
+        else:
+            results = [run_group(item) for item in items]
+        corrections, summaries = {}, defaultdict(list)
+        for part, grp_corr, rows in results:
+            corrections.update(grp_corr)
+            summaries[part].extend(rows)
         if diagnose:
             for part, rows in summaries.items():
                 def avg(key):
