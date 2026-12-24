@@ -1,0 +1,6 @@
+type: ExpertManifold
+momentum: -1
+history_window: 10
+memory_decay: 0.9
+max_angle: 0.35
+expert_step: 0.1

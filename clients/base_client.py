@@ -219,6 +219,10 @@ class Client():
         semantics = (ExpertSemantics(self.model)
                      if self.args.server.get("expert_semantic_bias", False) else None)
         self.expert_class_mass = {}
+        route = None
+        if self.args.server.get("type") == "ExpertManifold":
+            from clients.e7_mass import RouteMass
+            route = RouteMass(self.model)
 
         for local_epoch in range(self.args.trainer.local_epochs):
             end = time.time()
@@ -240,6 +244,9 @@ class Client():
                     loss = sum([self.weights[loss_key]*losses[loss_key] for loss_key in losses])
 
                 try:
+                    if route is not None:
+                        route.measure(losses["cls"])
+                        route_scale = scaler.get_scale()
                     scaler.scale(loss).backward()
                     scaler.unscale_(self.optimizer)
                     if diagnostics is not None:
@@ -250,12 +257,16 @@ class Client():
                     previous_scale = scaler.get_scale() if (activity is not None or semantics is not None) else None
                     scaler.step(self.optimizer)
                     scaler.update()
+                    if route is not None and scaler.get_scale() >= route_scale:
+                        route.commit()
                     if activity is not None and scaler.get_scale() >= previous_scale:
                         activity.finish_step()
                     if semantics is not None and scaler.get_scale() >= previous_scale:
                         semantics.finish_step()
 
                 except Exception as e:
+                    if route is not None:
+                        raise
                     print(e)
 
                 loss_meter.update(loss.item(), images.size(0))
@@ -268,6 +279,8 @@ class Client():
 
         if activity is not None:
             self.active_experts = activity.close()
+        if route is not None:
+            self.e7_mass = route.close()
         if semantics is not None:
             self.expert_class_mass = semantics.close()
 
@@ -362,5 +375,3 @@ class Client():
 
         del results
         return losses
-
-

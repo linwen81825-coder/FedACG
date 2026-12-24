@@ -337,3 +337,7 @@ class ServerDyn(Server):
             self.global_momentum[param_key] -= self.args.client.Dyn.alpha / self.args.trainer.num_clients * sum(local_deltas[param_key])
             local_weights[param_key] = sum(local_weights[param_key])/C - 1/self.args.client.Dyn.alpha * self.global_momentum[param_key]
         return local_weights
+
+
+from servers.e7 import ExpertManifold
+SERVER_REGISTRY.register()(ExpertManifold)

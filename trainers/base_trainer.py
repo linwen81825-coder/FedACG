@@ -176,7 +176,9 @@ class Trainer():
             client.setup(**setup_inputs)
             # Local Training
             local_model, local_loss_dict = client.local_train(global_epoch=task['global_epoch'])
-            if getattr(self.server, 'semantic_bias_enabled', False):
+            if self.args.server.get("type") == "ExpertManifold":
+                result_queue.put((local_model, local_loss_dict, (int(idx), len(local_dataset), client.e7_mass)))
+            elif getattr(self.server, 'semantic_bias_enabled', False):
                 result_queue.put((local_model, local_loss_dict, client.active_experts, client.expert_class_mass))
             elif getattr(self.server, 'active_expert_aggregation', False):
                 result_queue.put((local_model, local_loss_dict, client.active_experts))
@@ -235,6 +237,7 @@ class Trainer():
             client_active_experts = []
             semantic_mode = getattr(self.server, "semantic_bias_enabled", False)
             client_class_mass = []
+            e7_reports = []
 
             # FedACG lookahead momentum
             if self.args.server.get('FedACG'):
@@ -265,6 +268,8 @@ class Trainer():
 
                     result = result_queue.get()
                     local_state_dict, local_loss_dict = result[:2]
+                    if self.args.server.get("type") == "ExpertManifold":
+                        e7_reports.append(result[2])
                     if active_mode:
                         client_active_experts.append(result[2])
                     if semantic_mode:
@@ -289,6 +294,8 @@ class Trainer():
                     # Retrieve results from the queue
                     result = result_queue.get()
                     local_state_dict, local_loss_dict = result[:2]
+                    if self.args.server.get("type") == "ExpertManifold":
+                        e7_reports.append(result[2])
                     if active_mode:
                         client_active_experts.append(result[2])
                     if semantic_mode:
@@ -308,7 +315,7 @@ class Trainer():
 
 
             # Server-side
-            aggregate_kwargs = {}
+            aggregate_kwargs = {"reports": e7_reports} if e7_reports else {}
             if active_mode:
                 aggregate_kwargs = dict(client_active_experts=client_active_experts,
                                         previous_model_dict=prev_model_weight)
