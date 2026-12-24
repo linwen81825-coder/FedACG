@@ -32,6 +32,10 @@ class Client():
         self.args = args
         self.client_index = client_index
         self.model = model
+        if args.server.get('type') == 'ExpertCompare' and args.server.method == 'fed_moe':
+            for key, param in self.model.named_parameters():
+                if '.router.' in key:
+                    param.requires_grad_(False)
         self.expert_fedavg_keys = (
             switch_expert_parameter_keys(model)
             if args.server.get('expert_momentum_mode', 'fixed') == 'fedavg'

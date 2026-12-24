@@ -81,6 +81,9 @@ class Trainer():
 
         self.clients: List[Client] = [client_type(self.args, client_index=c, model=copy.deepcopy(self.model)) for c in range(self.args.trainer.num_clients)]
         self.server = server
+        self.personalized = getattr(server, 'personalized', False)
+        if self.args.server.type == 'ExpertCompare':
+            self.server.initialize(self.model)
         if self.args.server.momentum > 0 or self.args.client.get('Dyn'):
             self.server.set_momentum(self.model)
 
@@ -152,7 +155,10 @@ class Trainer():
             client.setup(**setup_inputs)
             # Local Training
             local_model, local_loss_dict = client.local_train(global_epoch=task['global_epoch'])
-            if getattr(self.server, 'needs_counts', False):
+            if self.personalized:
+                result_queue.put((local_model, local_loss_dict, getattr(client, 'dispatch_counts', None),
+                                  int(task['client_idx'])))
+            elif getattr(self.server, 'needs_counts', False):
                 result_queue.put((local_model, local_loss_dict, client.dispatch_counts))
             elif getattr(self.server, 'semantic_bias_enabled', False):
                 result_queue.put((local_model, local_loss_dict, client.active_experts, client.expert_class_mass))
@@ -203,6 +209,7 @@ class Trainer():
             local_deltas = defaultdict(list)
 
             local_models = []
+            received_ids = []
             active_mode = getattr(self.server, 'active_expert_aggregation', False)
             client_active_experts = []
             count_mode = getattr(self.server, 'needs_counts', False)
@@ -220,7 +227,8 @@ class Trainer():
             start = time.time()
             for i, client_idx in enumerate(selected_client_ids):
                 task_queue_input = {
-                    'state_dict': self.model.state_dict(),
+                    'state_dict': (self.server.client_state(global_state_dict, client_idx)
+                                   if self.personalized else self.model.state_dict()),
                     'client_idx': client_idx,
                     'local_lr': current_lr,
                     'global_epoch': epoch,
@@ -234,6 +242,8 @@ class Trainer():
 
                     result = result_queue.get()
                     local_state_dict, local_loss_dict = result[:2]
+                    if self.personalized:
+                        received_ids.append(result[3])
                     if count_mode:
                         dispatch_counts.append(result[2])
                     if active_mode:
@@ -255,6 +265,8 @@ class Trainer():
                     # Retrieve results from the queue
                     result = result_queue.get()
                     local_state_dict, local_loss_dict = result[:2]
+                    if self.personalized:
+                        received_ids.append(result[3])
                     if count_mode:
                         dispatch_counts.append(result[2])
                     if active_mode:
@@ -294,6 +306,10 @@ class Trainer():
                                 len(selected_client_ids), counts.count(0), len(counts))
             if semantic_mode:
                 aggregate_kwargs.update(client_class_mass=client_class_mass, round_index=epoch)
+            if self.personalized:
+                if sorted(received_ids) != sorted(selected_client_ids):
+                    raise RuntimeError('Client result IDs differ from the sampled clients')
+                selected_client_ids = received_ids
             updated_global_state_dict = self.server.aggregate(local_weights, local_deltas,
                                                               selected_client_ids, copy.deepcopy(global_state_dict), current_lr,
                                                               **aggregate_kwargs)
@@ -302,6 +318,8 @@ class Trainer():
                 preserve_frozen_state(updated_global_state_dict, prev_model_weight,
                                       self.server, self.frozen_ablation_keys)
             self.model.load_state_dict(updated_global_state_dict)
+            if getattr(self.server, 'method', None) == 'fed_moe':
+                self.server.train_routers(self.model, self.eval_device)
 
             local_datasets = [DatasetSplit(self.datasets['train'], idxs=self.local_dataset_split_ids[client_id]) for client_id in selected_client_ids]
 
@@ -343,7 +361,12 @@ class Trainer():
         if suffix:
             model_path = Path(f"{model_path}.{suffix}")
         
-        save_checkpoint(self.model, model_path, epoch, save_torch=True, use_breakpoint=False)      
+        if self.personalized:
+            torch.save(dict(epoch=epoch, model_state_dict=self.model.state_dict(),
+                            private=self.server.private, method=self.server.method,
+                            clients=self.num_clients, seed=self.args.seed), model_path)
+        else:
+            save_checkpoint(self.model, model_path, epoch, save_torch=True, use_breakpoint=False)
         print(f'Saved model at {model_path}')  
         return
     
@@ -351,7 +374,13 @@ class Trainer():
     def load_model(self) -> None:
         if self.args.get('load_model_path'):
             saved_dict = torch.load(self.args.load_model_path)
-            self.model.load_state_dict(saved_dict['model_state_dict'], strict=False)
+            if self.personalized:
+                if (saved_dict.get('method') != self.server.method
+                        or saved_dict.get('clients') != self.num_clients
+                        or saved_dict.get('seed') != self.args.seed):
+                    raise ValueError('Need matching personalized checkpoint, client count and seed')
+                self.server.private = saved_dict['private']
+            self.model.load_state_dict(saved_dict['model_state_dict'], strict=self.personalized)
             self.start_round = saved_dict["epoch"]+1
             logger.warning(f'Load model from {self.args.load_model_path}, epoch {saved_dict["epoch"]}')
             
@@ -367,6 +396,13 @@ class Trainer():
 
     def evaluate(self, epoch: int, local_datasets: List[torch.utils.data.Dataset] = None) -> Dict:
 
+        if self.personalized:
+            results = self.server.evaluate_private(
+                self.model, self.datasets['test'], self.eval_device,
+                self.args.evaler.batch_size or self.args.batch_size)
+            logger.warning('[Epoch %d] Personalized Test Accuracy: %.2f%%', epoch, results['acc'])
+            self.wandb_log({f'personalized_acc/{self.args.dataset.name}': results['acc']}, step=epoch)
+            return results
         results = self.evaler.eval(model=copy.deepcopy(self.model), epoch=epoch)
         acc = results["acc"]
 

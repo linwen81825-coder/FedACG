@@ -1,4 +1,4 @@
-"""Expert-only Switch adaptations. See EXPERT_COMPARE.md for protocol differences."""
+"""Switch adaptations. See EXPERT_COMPARE.md for protocol differences."""
 from copy import copy, deepcopy
 import logging
 import math
@@ -7,7 +7,8 @@ import torch
 import torch.nn.functional as F
 
 from models.switch_transformer import TopKMoE
-from servers.base import ServerM
+from servers.base import Server
+from models.expert_parameters import switch_expert_parameter_groups
 from servers.build import SERVER_REGISTRY
 
 logger = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ def reserve_examples(splits, size, seed):
 
 
 def da_weights(proxies, neighbors, temperature):
-    """E x (C*E), averaging the personalized Eq. 11 outputs by slot."""
+    """One Eq. 11 row per (client, expert), in client-major order."""
     clients, experts, dim = proxies.shape
     unit = F.normalize(proxies.float().reshape(-1, dim), dim=1)
     scores = unit @ unit.T
@@ -37,7 +38,7 @@ def da_weights(proxies, neighbors, temperature):
     k = min(neighbors + 1, len(scores))
     threshold = scores.topk(k, dim=1).values[:, -1:]
     logits = scores.masked_fill(scores < threshold, -torch.inf) / temperature
-    return logits.softmax(1).view(clients, experts, -1).mean(0)
+    return logits.softmax(1)
 
 
 def eda_weights(counts):
@@ -54,34 +55,46 @@ def correlation_weights(routes, confidence):
     return (routes.T @ confidence / len(routes)).softmax(dim=1)
 
 
+def vla_private(key):
+    return (not key.startswith('blocks.') or '.head.' in key)
+
+
 @SERVER_REGISTRY.register()
-class ExpertCompare(ServerM):
+class ExpertCompare(Server):
+    """No server momentum, lookahead or local proximal term."""
     def __init__(self, args):
         super().__init__(args)
         cfg = args.server
         self.method = cfg.method
-        if self.method not in ('equal', 'fedmoe_da', 'fedvla', 'ddome', 'fed_moe'):
-            raise ValueError('Unknown expert comparison method')
-        if (not cfg.FedACG or cfg.momentum <= 0 or self.semantic_bias_enabled
-                or self.expert_momentum_mode != 'fixed' or self.active_expert_aggregation
-                or self.consensus or self.fixed_expert_momentum is not None):
-            raise ValueError('Use the unmodified ExpertCompare momentum/aggregation settings')
+        if self.method not in ('fedmoe_da', 'fedvla', 'ddome', 'fed_moe'):
+            raise ValueError('Use server=FedACG client=ACG for the original Equal control')
+        if cfg.FedACG or cfg.momentum > 0 or args.client.get('prox_loss') or args.client.get('Dyn'):
+            raise ValueError('Use client=SwitchCompare and disable server momentum/FedACG')
         if not (isinstance(cfg.neighbors, int) and cfg.neighbors >= 0
                 and math.isfinite(cfg.temperature) and cfg.temperature > 0
                 and 0 < cfg.mix <= 1 and isinstance(cfg.reserve_size, int)
-                and cfg.reserve_size >= int(self.method == 'fed_moe')):
-            raise ValueError('Invalid neighbors, temperature, mix or reserve_size')
+                and cfg.reserve_size >= int(self.method == 'fed_moe')
+                and math.isfinite(cfg.gate_lr) and cfg.gate_lr > 0
+                and math.isfinite(cfg.entropy) and cfg.entropy >= 0):
+            raise ValueError('Invalid expert comparison hyperparameters')
+        if args.ablation.train != 'all':
+            raise ValueError('Comparison methods require ablation.train=all')
         self.active_expert_aggregation = self.method == 'ddome'
         self.needs_counts = self.method == 'fedvla'
+        self.personalized = self.method in ('fedmoe_da', 'fedvla')
+        self.private = {}
 
-    def set_momentum(self, model):
-        super().set_momentum(model)
-        self.layers = {name: module.num_experts for name, module in model.named_modules()
-                       if isinstance(module, TopKMoE)}
-        if not self.layers:
-            raise ValueError("ExpertCompare requires Switch TopKMoE layers")
-        logger.info("Switch expert adaptation=%s layers=%d reserve=%d",
-                    self.method, len(self.layers), self.args.server.reserve_size)
+    def initialize(self, model):
+        self.layers = {name: m.num_experts for name, m in model.named_modules()
+                       if isinstance(m, TopKMoE)}
+        self.expert_groups = switch_expert_parameter_groups(model)
+        self.by_key = {key: name for name, keys in self.expert_groups.items() for key in keys}
+        logger.info('Switch comparison %s | layers=%d reserve=%d', self.method,
+                    len(self.layers), self.args.server.reserve_size)
+
+    def client_state(self, state, cid):
+        # Unseen clients start with the original initialization for private keys.
+        return {**state, **self.private.get(int(cid), {})}
 
     def prepare_split(self, splits, datasets):
         splits, ids = reserve_examples(splits, self.args.server.reserve_size, self.args.seed)
@@ -120,58 +133,126 @@ class ExpertCompare(ServerM):
         confidence = torch.cat(probs, dim=1)
         return {name: correlation_weights(q, confidence).cpu() for name, q in routes.items()}
 
-    @torch.no_grad()
-    def aggregate(self, local_weights, local_deltas, client_ids, model_dict, current_lr,
-                  counts=None, probe_weights=None, **kwargs):
-        if self.method in ('equal', 'ddome'):
-            return super().aggregate(local_weights, local_deltas, client_ids,
-                                     model_dict, current_lr, **kwargs)
+    def _personalize_da(self, weights, ids):
+        """Keep routers local. Mix experts within a layer, never across layers."""
         cfg = self.args.server
-        clients = len(client_ids)
-        if self.needs_counts and (counts is None or len(counts) != clients):
-            raise ValueError('Expected one routing histogram per client')
-        # Sources are in result-queue order, as are their counts and probe scores.
-        overrides = {}
-        for layer, experts in self.layers.items():
+        for layer, n in self.layers.items():
             prefix = layer + '.experts.'
-            if self.method == 'fedmoe_da':
-                proxies = torch.stack(local_weights[layer + '.router.weight'])
-                weights = da_weights(proxies, cfg.neighbors, cfg.temperature)
-            elif self.needs_counts:
-                hist = torch.tensor([[row.get(prefix + str(e), 0) for e in range(experts)]
-                                     for row in counts])
-                weights = eda_weights(hist).expand(experts, -1)
-            else:
-                weights = probe_weights[layer]
-            # Combine matching tensors only. DA permits cross-slot sources in this layer.
-            for key in model_dict:
+            proxies = torch.stack(weights[layer + '.router.weight'])
+            matrix = da_weights(proxies, cfg.neighbors, cfg.temperature)
+            for key in weights:
                 if not key.startswith(prefix + '0.'):
                     continue
                 suffix = key[len(prefix) + 1:]
-                keys = [prefix + str(e) + suffix for e in range(experts)]
-                if self.method == 'fedmoe_da':
-                    source = torch.stack([local_weights[k][i] for i in range(clients)
-                                          for k in keys]).flatten(1)
-                    merged = weights.to(source) @ source
-                    for k, value in zip(keys, merged):
-                        overrides[k] = value.view_as(model_dict[k])
-                else:
-                    for k, row in zip(keys, weights):
-                        source = torch.stack(local_weights[k])
-                        value = (row.to(source) @ source.flatten(1)).view_as(model_dict[k])
-                        if self.method == 'fed_moe':
-                            value = torch.lerp(model_dict[k], value, cfg.mix)
-                        overrides[k] = value
-        # A cross-slot mix must also include the difference between initial slots.
-        # Use the same innovation for the returned weights and future lookahead.
+                keys = [prefix + str(e) + suffix for e in range(n)]
+                source = torch.stack([weights[k][i] for i in range(len(ids)) for k in keys])
+                merged = (matrix.to(source) @ source.flatten(1)).view_as(source)
+                for i, cid in enumerate(ids):
+                    for e, k in enumerate(keys):
+                        # A view would pin other clients' old expert tensors in memory.
+                        self.private[cid][k] = merged[i*n + e].clone()
+
+    def _vla_weights(self, counts):
+        # A block can have both attention-output and FFN experts.
+        blocks = {}
+        for layer, n in self.layers.items():
+            block = '.'.join(layer.split('.')[:2])
+            blocks.setdefault(block, []).extend(layer + '.experts.' + str(e) for e in range(n))
+        return {block: eda_weights(torch.tensor([[row.get(name, 0) for name in names]
+                                                 for row in counts]))
+                for block, names in blocks.items()}
+
+    @torch.no_grad()
+    def aggregate(self, local_weights, local_deltas, client_ids, model_dict, current_lr,
+                  counts=None, probe_weights=None, client_active_experts=None,
+                  previous_model_dict=None):
+        ids = list(map(int, client_ids))
+        n = len(ids)
+        if not n or len(set(ids)) != n or any(len(xs) != n for xs in local_weights.values()):
+            raise ValueError('Expected one model per participating client')
+        if self.needs_counts:
+            if counts is None or len(counts) != n:
+                raise ValueError('Expected one dispatch histogram per client')
+            block_weights = self._vla_weights(counts)
+        if self.active_expert_aggregation:
+            if client_active_experts is None or len(client_active_experts) != n:
+                raise ValueError('Expected one activity mask per client')
+        if self.personalized:
+            for i, cid in enumerate(ids):
+                self.private[cid] = {
+                    k: xs[i].clone() for k, xs in local_weights.items()
+                    if (vla_private(k) if self.needs_counts else '.router.' in k)}
+            if self.method == 'fedmoe_da':
+                self._personalize_da(local_weights, ids)
+
+        result = dict(model_dict)
         for key, values in local_weights.items():
-            if key in overrides:
-                value = overrides[key]
-                delta = value - model_dict[key]
+            if self.personalized and key in self.private[ids[0]]:
+                continue
+            if self.needs_counts:
+                row = block_weights['.'.join(key.split('.')[:2])]
+                result[key] = sum(float(w) * x for w, x in zip(row, values))
+            elif self.method == 'fed_moe' and '.router.' in key:
+                continue  # updated only on the server after expert aggregation
+            elif self.method == 'fed_moe' and key in self.by_key:
+                layer, slot = self.by_key[key].rsplit('.experts.', 1)
+                row = probe_weights[layer][int(slot)]
+                target = sum(float(w) * x for w, x in zip(row, values))
+                result[key] = torch.lerp(model_dict[key], target, self.args.server.mix)
+            elif self.active_expert_aggregation and key in self.by_key:
+                used = [x for x, mask in zip(values, client_active_experts)
+                        if self.by_key[key] in mask]
+                if used:
+                    result[key] = sum(used) / len(used)
             else:
-                value = sum(values) / clients
-                delta = sum(local_deltas[key]) / clients
-            local_weights[key] = value
-            self.global_delta[key] = delta
-            self.global_momentum[key] = cfg.momentum * self.global_momentum[key] + delta
-        return local_weights
+                result[key] = sum(values) / n
+        return result
+
+    def train_routers(self, model, device):
+        """One SGD step on the reserved set, with all non-router tensors fixed."""
+        net = deepcopy(model).to(device).eval()
+        routers = {}
+        for key, param in net.named_parameters():
+            param.requires_grad_('.router.' in key)
+            if param.requires_grad:
+                routers[key] = param
+        entropies = []
+
+        def entropy_hook(module, inputs, logits):
+            logp = logits.float().log_softmax(-1)
+            entropies.append(-(logp.exp() * logp).sum(-1).mean())
+
+        hooks = [m.router.register_forward_hook(entropy_hook) for m in net.modules()
+                 if isinstance(m, TopKMoE)]
+        try:
+            images, labels = (t.to(device) for t in self.probe)
+            loss = F.cross_entropy(net(images)['logit'], labels)
+            loss = loss + self.args.server.entropy * torch.stack(entropies).mean()
+            if not torch.isfinite(loss):
+                raise FloatingPointError('Non-finite server router loss')
+            loss.backward()
+            torch.optim.SGD(routers.values(), lr=self.args.server.gate_lr).step()
+            model.load_state_dict(routers, strict=False)
+        finally:
+            for hook in hooks:
+                hook.remove()
+
+    @torch.no_grad()
+    def evaluate_private(self, model, dataset, device, batch_size):
+        """Score every test image once. Assignment is fixed and label blind."""
+        net = deepcopy(model).to(device).eval()
+        n = self.args.trainer.num_clients
+        rng = torch.Generator().manual_seed(self.args.seed)
+        order = torch.randperm(len(dataset), generator=rng).tolist()
+        correct = 0
+        for cid in range(n):
+            indices = order[cid::n]
+            if not indices:
+                continue
+            net.load_state_dict(self.client_state(model.state_dict(), cid))
+            loader = torch.utils.data.DataLoader(torch.utils.data.Subset(dataset, indices),
+                                                 batch_size=batch_size, generator=rng)
+            for images, labels in loader:
+                pred = net(images.to(device))['logit'].argmax(1)
+                correct += (pred.cpu() == labels).sum().item()
+        return {'acc': 100. * correct / len(dataset)}
