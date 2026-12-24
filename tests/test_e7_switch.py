@@ -8,10 +8,11 @@ from servers.e7 import ExpertManifold
 
 def test_switch_e7():
     torch.manual_seed(7)
-    args = NS(model=NS(name='SwitchTransformer', expert_attention_output=False),
+    args = NS(model=NS(name='SwitchTransformer', expert_attention_output=False, depth=2, num_experts=2),
               server=NS(history_window=2, memory_decay=.9, max_angle=.35, expert_step=.1),
               seed=7, log_dir=None, client={}, load_model_path=False, ablation=NS(train='all'))
     for heads in [False, True]:
+        args.model.expert_classifier = heads
         server = ExpertManifold(args)
         model = SwitchTransformer(args, embed_dim=16, num_heads=2, depth=2,
                                   expert_hidden_dim=32, base_grid_size=2,
@@ -36,8 +37,21 @@ def test_switch_e7():
                 for k, v in model.state_dict().items():
                     weights.setdefault(k, []).append(v.clone())
                     deltas.setdefault(k, []).append(v - state[k])
+            before = state.copy()
             state = server.aggregate(weights, deltas, sorted(ids), state, .01, reports)
-            assert len(server.rows) == 8
+            assert len(server.rows) == (10 if heads else 8)
+            if heads:
+                for i in range(2):
+                    group = f"blocks.1.moe.experts.{i}.head"
+                    assert group in server.banks
+                    names = [group + ".weight", group + ".bias"]
+                    change = torch.cat([(before[k] - state[k]).flatten() for k in names])
+                    torch.testing.assert_close(change, .1 * server.previous_expert_updates[group])
+                    if server.round_id == 2:
+                        assert next(r for r in server.rows if r["group"] == group)["cached"] == 2
+            else:
+                a, b = weights["head.weight"]
+                torch.testing.assert_close(state["head.weight"], (ids[0]*a + ids[1]*b) / sum(ids))
             assert all(torch.isfinite(t).all() for t in state.values())
             key = 'blocks.0.moe.router.weight'
             a, b = weights[key]

@@ -263,18 +263,26 @@ class ExpertManifold:
         mass = {cid: m for cid, _, m in reports}
         groups = {}
         for name, tensor in model_dict.items():
-            match = re.fullmatch(r"(blocks\.\d+\.moe)\.experts\.(\d+)\.(?:ffn\.)?([03])\.(weight|bias)", name)
+            match = re.fullmatch(r"(blocks\.\d+\.moe)\.experts\.(\d+)\.((?:ffn\.)?[03]|head)\.(weight|bias)", name)
             if match:
                 block, expert, fc, _ = match.groups()
+                fc = fc.split(".")[-1]
                 groups[(block, int(expert), fc)] = name.rsplit(".", 1)[0]
             else:
-                # Includes routers and optional expert-specific classifiers.
+                # Includes routers and the optional shared classifier.
                 avg = torch.zeros_like(tensor)
                 for value, (_, n, _) in zip(local_weights[name], reports):
                     avg.add_(value.to(avg), alpha=n / total)
                 model_dict[name] = avg
-        if not groups or len(groups) != 2 * sum(map(len, mass[ids[0]].values())):
-            raise ValueError("Incomplete E7 FC groups")
+        # Expert heads use the same CLS route mass as their final FFN,
+        # with separate directions, history banks and spherical corrections.
+        last = f"blocks.{self.cfg.model.depth - 1}.moe"
+        expected = {(block, i, fc) for block, values in mass[ids[0]].items()
+                    for i in range(len(values)) for fc in ("0", "3")}
+        if self.cfg.model.expert_classifier:
+            expected.update((last, i, "head") for i in range(self.cfg.model.num_experts))
+        if not groups or set(groups) != expected:
+            raise ValueError("Incomplete or unexpected E7 expert groups")
 
         for (block, expert, fc), key in groups.items():
             names = [key + ".weight", key + ".bias"]
